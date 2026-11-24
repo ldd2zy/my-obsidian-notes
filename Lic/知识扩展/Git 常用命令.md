@@ -1294,7 +1294,7 @@ git push origin dev
 ## 6. 删除功能分支
 
 ```bash
-git branch -d feature/new-function
+git branch -D feature/new-function
 
 git push origin --delete feature/new-function
 ```
