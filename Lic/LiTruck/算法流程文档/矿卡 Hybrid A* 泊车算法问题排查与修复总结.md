@@ -1,1507 +1,1910 @@
+## 1. Hybrid A* 是什么？
 
+Hybrid A*（混合 A*）是一种结合了 A* 搜索思想和车辆运动学模型的路径规划算法。
 
-> 日期：2026-11-25  
-> 项目：矿卡混合 A* 自动泊车算法  
-> 核心文件：`hybrid_a_star.cpp`  
-> 关联文件：`node3d.cpp`、`node3d.h`  
-> 本次目标：解决 Hybrid A* 搜索节点异常徘徊、OPEN 集更新不正确、搜索代价异常以及 RS 曲线解析扩展状态处理不严谨等问题。
+普通二维 A*：
 
----
+- 在二维栅格地图上搜索。
+    
+- 每个栅格通常作为一个搜索节点。
+    
+- 车辆可以向相邻栅格移动。
+    
+- 不直接考虑车辆转向角、轴距、最小转弯半径等运动学约束。
+    
 
-## 一、问题背景：最初出现了什么现象？
+Hybrid A*：
 
-最开始排查时，Hybrid A* 的表现并不正常。
+- 搜索节点表示车辆的运动学状态。
+    
+- 节点包含车辆的位置和航向角。
+    
+- 根据车辆运动学模型生成下一时刻的候选状态。
+    
+- 搜索过程中考虑前进、倒车、转向等约束。
+    
+- 通常使用二维 DP 栅格地图提供启发式代价。
+    
+- 使用 Reed-Shepp（RS）曲线尝试直接连接当前节点与目标点。
+    
 
-主要现象包括：
+核心思想：
 
-1. 正常的 Hybrid A* 栅格节点扩展无法有效向目标推进。
-2. 搜索节点的坐标一直在一个较小范围内徘徊，例如之前日志中出现过节点反复在 `x≈101、y≈107` 附近活动。
-3. OPEN 集中已经存在的节点，后续即使找到了更低代价的路径，也没有得到正确更新。
-4. 搜索过程中可能出现大量重复节点，搜索效率不理想。
-5. 规划结果有时主要依赖 Reed-Shepp（RS）曲线直接连接，而正常的 Hybrid A* 栅格搜索没有发挥应有作用。
-6. 部分代价计算和搜索统计存在问题，导致日志中的数据不能准确反映实际搜索情况。
-
-这些现象不能简单归结为搜索范围不够、迭代次数不够或者步长不合适。
-
-经过逐步排查，问题主要集中在以下几个方面：
-
-- 节点状态索引是否完整；
-- OPEN 集是否允许更优路径更新；
-- 节点扩展代价是否正确；
-- 轨迹采样点数量与实际运动距离是否混淆；
-- RS 解析扩展成功状态是否正确管理；
-- 搜索统计是否重复累计。
-
----
-
-## 二、最初代码存在的问题汇总
-
-| 序号  | 问题位置                           | 原来的问题                       | 可能造成的影响             | 修复情况      |
-| --- | ------------------------------ | --------------------------- | ------------------- | --------- |
-| 1   | `Node3d::GetIndex()` / 状态索引    | 节点索引没有完整区分节点状态              | 不同运动状态可能被错误地当成同一个节点 | 重点检查并完善   |
-| 2   | `Plan()` 中 OPEN 集更新            | 已存在节点找到更低代价时，没有正确替换和重新入队    | 搜索可能一直使用旧代价节点       | 已处理       |
-| 3   | `Plan()` 中优先队列                 | OPEN 集更新后，旧队列记录可能仍然存在       | 旧节点记录可能被重复弹出        | 使用版本号机制处理 |
-| 4   | `TrajCost()`                   | 将轨迹采样点数量当成实际行驶距离使用          | 运动代价被错误放大           | 已修复       |
-| 5   | `ShouldTryAnalyticExpansion()` | 缺少必要的空指针和距离参数检查，日志输出过多      | 稳定性和调试可读性下降         | 已处理       |
-| 6   | `AnalyticExpansion()`          | RS 路径尚未确认成功装入搜索结果，就提前记录成功状态 | RS 成功标志与实际最终节点可能不一致 | 已修复       |
-| 7   | `Next_node_generator()`        | 输入参数缺少完整合法性检查               | 异常参数可能造成扩展计算错误      | 已增加检查     |
-| 8   | `Plan()` 搜索统计                  | 节点生成次数、耗时存在重复累计             | 统计结果不准确             | 已修复       |
-| 9   | `ValidityCheck()`              | 需要严格检查轨迹采样点、边界和障碍物          | 避免无效轨迹进入搜索          | 已整理检查逻辑   |
-| 10  | `GetResult()`                  | 需要保证节点链和每个节点轨迹数据有效          | 避免结果回溯时出现异常         | 已整理检查逻辑   |
-
-下面逐项解释。
+__利用 A_ 的搜索策略寻找车辆运动学状态，同时利用 RS 曲线尝试快速连接终点。_*
 
 ---
 
-## 三、问题一：节点状态索引不完整
+## 2. 首先区分三个不同层级
 
-### 1. 问题位置
+理解 Hybrid A*，最重要的是区分：
 
-主要涉及：
+1. 地图栅格
+    
+2. 搜索节点
+    
+3. 轨迹采样点
+    
 
-- `node3d.cpp`
-- `node3d.h`
-- `Node3d::GetIndex()` 或实际生成节点索引的函数
-- `HybridAStar::Plan()`
+它们不是同一个东西。
 
-### 2. 为什么节点索引非常重要？
+### 2.1 地图栅格
 
-Hybrid A* 并不是简单地按照二维坐标搜索。
-
-一个节点至少涉及以下状态：
-
-- X 坐标；
-- Y 坐标；
-- 航向角 phi；
-- 行驶方向；
-- 转向状态。
+地图栅格是对二维环境进行离散化后的单元。
 
 例如：
 
-```text
-节点 A：
-x = 100
-y = 107
-phi = 1.57
-direction = 前进
-steer = 左转
-
-节点 B：
-x = 100
-y = 107
-phi = 1.57
-direction = 倒车
-steer = 左转
+```
+xy_grid_resolution = 0.5 m
 ```
 
-这两个节点虽然位置和航向角相同，但是运动状态不同。
+表示每个栅格的边长为 0.5 m。
 
-前进和倒车不能直接视为同一个搜索状态。
+栅格地图主要用于：
 
-如果节点索引只包含 X、Y、phi，那么上述两个节点可能得到相同的索引。
+- 表示障碍物。
+    
+- 生成 DP 启发式代价地图。
+    
+- 查询当前位置到目标区域的代价。
+    
+- 辅助碰撞检测或代价计算。
+    
 
-这样就会出现一个问题：
+注意：
 
-**算法可能错误地认为某个状态已经被搜索过，从而忽略实际上不同的运动状态。**
+Hybrid A* 并不是简单地按照二维栅格逐格扩展车辆。
 
-### 3. 修改方向
+### 2.2 搜索节点 Node3d
 
-节点索引需要能够区分实际参与搜索的状态。
+Hybrid A* 中，一个搜索节点表示车辆的一个离散化运动学状态。
 
-本次排查中，重点检查并完善了节点索引，使其能够区分：
+通常可以表示为：
 
-```text
-X
-Y
-phi
-direction
-steer
+```
+Node3d = (x, y, phi)
 ```
 
 其中：
 
-- `X、Y`：区分空间位置；
-- `phi`：区分车辆朝向；
-- `direction`：区分前进和倒车；
-- `steer`：区分转向状态。
+- x：车辆位置 X。
+    
+- y：车辆位置 Y。
+    
+- phi：车辆航向角。
+    
 
-需要注意：这里的状态离散化方式必须与 `Node3d` 的实际索引实现一致，不能只在 `GetIndex()` 中增加字段，却不保证这些字段的离散化和取值规则正确。
+还可能保存：
 
-### 4. 修改后的意义
+- kappa：曲率。
+    
+- pre_node：父节点。
+    
+- xs、ys：当前运动段的轨迹采样点。
+    
+- phis：采样点对应的航向角。
+    
+- kappas：采样点对应的曲率。
+    
+- direction：前进或倒车方向。
+    
+- steering：转向输入。
+    
+- cost：搜索代价。
+    
 
-避免不同运动状态因为位置和航向角相同而发生错误合并。
+注意：
 
-这对矿卡这种车身较长、需要多次前进倒车切换的车辆尤其重要。
+一个 Node3d 的搜索索引通常代表这次运动扩展的终点状态，但它内部可能保存从父节点到自身终点的整段轨迹。
+
+因此：
+
+**一个搜索节点不一定只保存一个坐标点，它还可能保存一整段局部运动轨迹。**
+
+### 2.3 轨迹采样点
+
+轨迹采样点用于描述车辆从当前节点运动到下一个节点的过程。
+
+例如：
+
+```
+当前节点 A
+    |
+    | 0.2 m
+    |
+采样点 1
+    |
+    | 0.2 m
+    |
+采样点 2
+    |
+    | 0.2 m
+    |
+下一个节点 B
+```
+
+这些点主要用于：
+
+- 描述局部运动轨迹。
+    
+- 检查车辆运动过程中是否碰撞障碍物。
+    
+- 保存最终输出路径所需的轨迹信息。
+    
+
+通常不会把每个轨迹采样点都放入 OPEN 队列。
+
+真正参与搜索的是运动扩展生成的候选 Node3d。
 
 ---
 
-## 四、问题二：OPEN 集没有正确更新更优节点
+## 3. 三种分辨率和步长的区别
 
-### 1. 问题位置
+Hybrid A* 中容易混淆三个参数。
 
-```cpp
-HybridAStar::Plan()
-```
+|参数|含义|作用|
+|---|---|---|
+|xy_grid_resolution|二维地图栅格分辨率|地图离散化|
+|状态离散分辨率|x、y、航向角的离散化精度|搜索节点索引与状态去重|
+|step_size|每次运动积分的距离|控制轨迹采样间隔|
 
-这是本次非常重要的修改。
+注意：
 
-### 2. 原来的问题
+状态离散分辨率需要结合 Node3d 的 GetIndex() 和相关配置确认，不能直接认为它等于 xy_grid_resolution。
 
-Hybrid A* 使用 OPEN 集保存待扩展节点。
-
-当算法扩展出一个新节点时，需要判断：
-
-- 这个节点是否已经存在于 OPEN 集；
-- 如果不存在，直接插入；
-- 如果已经存在，需要比较新旧路径代价；
-- 如果新路径代价更低，需要更新原来的节点。
-
-原来的逻辑存在一个关键问题：
-
-**节点已经存在于 OPEN 集时，没有正确处理更优路径更新。**
-
-假设同一个节点状态被两条路径到达：
-
-```text
-第一次到达：
-
-节点 A
-g_old = 100
-h = 50
-f_old = 150
-```
-
-第二次到达：
-
-```text
-节点 A
-g_new = 70
-h = 50
-f_new = 120
-```
-
-显然：
-
-```text
-g_new < g_old
-```
-
-第二条路径更好。
-
-但是如果程序只判断节点是否存在，而不更新已有节点，就会继续保留：
-
-```text
-g_old = 100
-f_old = 150
-```
-
-算法丢失了更优路径。
-
-这会影响：
-
-- 节点扩展顺序；
-- 最终搜索代价；
-- OPEN 集中的节点质量；
-- 搜索向目标推进的能力。
-
-### 3. 修改后的逻辑
-
-修改后采用以下逻辑：
-
-```cpp
-if (节点不在 OPEN 集中)
-{
-    插入新节点;
-}
-else
-{
-    比较新旧 g 值;
-
-    if (new_g < old_g)
-    {
-        使用新节点替换旧节点;
-        更新节点版本号;
-        重新加入优先队列;
-    }
-}
-```
-
-关键判断：
-
-```cpp
-if (new_g + 1e-6 < old_g)
-```
-
-这里使用 `1e-6` 是为了避免浮点数比较时出现微小误差。
-
-### 4. 为什么还需要版本号？
-
-这里还有一个容易忽略的问题。
-
-OPEN 集通常由两部分组成：
-
-```text
-open_set_
-open_pq_
-```
-
-其中：
-
-- `open_set_`：保存当前有效的节点；
-- `open_pq_`：优先队列，负责按照代价排序。
-
-当某个节点找到更优路径时，即使更新了 `open_set_`，之前加入优先队列的旧记录仍然可能存在。
-
-例如：
-
-```text
-第一次入队：
-
-节点 A
-f = 150
-version = 1
-
-第二次发现更优路径：
-
-节点 A
-f = 120
-version = 2
-```
-
-此时优先队列里可能同时存在：
-
-```text
-A，f = 150，version = 1
-A，f = 120，version = 2
-```
-
-如果不处理旧记录，旧节点可能再次被弹出。
-
-### 5. 修改后的版本号机制
-
-增加或使用：
-
-```cpp
-open_version_
-```
-
-每次节点被更新时，版本号递增。
-
-节点入队时记录当前版本号。
-
-出队时检查：
-
-```cpp
-if (queue_entry.version != open_version_[node_id])
-{
-    // 这是过期记录
-    continue;
-}
-```
-
-这样就能保证：
-
-**优先队列只处理当前版本有效的节点。**
-
-### 6. 修改后的效果
-
-这部分解决的是搜索过程中的核心数据结构问题。
-
-它让 Hybrid A* 能够正确保留更低代价的路径，不再因为旧节点记录而影响后续搜索。
-
----
-
-## 五、问题三：TrajCost() 把采样点数量误当成实际行驶距离
-
-### 1. 问题位置
-
-```cpp
-HybridAStar::TrajCost()
-```
-
-这是本次确认并修复的一个明确问题。
-
-### 2. 原来的代码问题
-
-原来的计算逻辑中存在类似：
-
-```cpp
-piecewise_cost +=
-    static_cast<double>(next_node->GetStepSize() - 1) *
-    step_size_ *
-    traj_forward_penalty_;
-```
-
-倒车代价也有类似写法。
-
-表面看起来是在计算运动距离，但实际上这里混淆了两个完全不同的概念：
-
-```text
-GetStepSize()
-step_size_
-```
-
-### 3. 两个变量分别代表什么？
-
-#### GetStepSize()
-
-在当前 `Node3d` 实现中，`GetStepSize()` 返回的是轨迹采样点数量。
-
-例如：
-
-```text
-traversed_x_：
-
-点 0
-点 1
-点 2
-点 3
-点 4
-```
-
-那么：
-
-```cpp
-GetStepSize() = 5
-```
-
-它表示有 5 个轨迹采样点。
-
-并不代表车辆行驶了 5 米。
-
-#### step_size_
-
-在 `Next_node_generator()` 中，`step_size_` 表示一次节点动作的实际行驶距离。
-
-例如：
-
-```cpp
-step_size_ = 0.5;
-```
-
-代表这次节点扩展实际行驶 0.5 米。
-
-### 4. 原计算为什么错误？
+### 3.1 举例
 
 假设：
 
-```text
-实际行驶距离 = 0.5 m
-轨迹采样点数量 = 3
+```
+xy_grid_resolution = 0.5 m
+step_size = 0.2 m
 ```
 
 那么：
 
-```cpp
-GetStepSize() - 1 = 2
-```
+- 地图栅格每格边长为 0.5 m。
+    
+- 车辆每次运动积分 0.2 m。
+    
+- 一次运动扩展可能包含多个轨迹采样点。
+    
 
-原代码计算的距离相当于：
+因此，轨迹采样间隔可以比地图栅格更小。
 
-```text
-2 × 0.5 = 1.0 m
-```
-
-实际只行驶了：
-
-```text
-0.5 m
-```
-
-运动距离被放大了。
-
-当节点扩展的轨迹采样点更多时，这种误差还会进一步增加。
-
-最终造成：
-
-- 前进代价不准确；
-- 倒车代价不准确；
-- 搜索路径总代价不准确；
-- 不同节点之间的代价比较失去合理性。
-
-### 5. 修改后的代码
-
-修改为直接使用实际动作距离：
-
-```cpp
-const double traveled_distance = std::abs(step_size_);
-
-if (next_node->GetDirec())
-{
-    piecewise_cost +=
-        traveled_distance * traj_forward_penalty_;
-}
-else
-{
-    piecewise_cost +=
-        traveled_distance * traj_back_penalty_;
-}
-```
-
-### 6. 修改后的意义
-
-现在运动代价按照真实行驶距离计算，而不是按照轨迹采样点数量计算。
-
-这也明确区分了：
-
-```text
-节点扩展距离：step_size_
-
-轨迹采样数量：GetStepSize()
-
-单个采样点间隔：ds
-```
-
-三者不能混用。
+**采样点更密集，不代表搜索节点也按照同样的间隔增加。**
 
 ---
 
-## 六、问题四：Next_node_generator() 的节点扩展参数检查
+## 4. Next_node_generator()：普通节点扩展
 
-### 1. 问题位置
+这是 Hybrid A* 普通运动学扩展的核心函数。
 
-```cpp
-HybridAStar::Next_node_generator()
+### 4.1 确定转向角和前进/倒车方向
+
+代码：
+
 ```
+if (next_node_index < static_cast<double>(next_node_num_) / 2) {
+    steering =
+        -max_steer_angle_ +
+        (2 * max_steer_angle_ / (static_cast<double>(next_node_num_) / 2 - 1)) *
+            static_cast<double>(next_node_index);
 
-### 2. 原来的问题
+    traveled_distance = step_size_;
+} else {
+    size_t index = next_node_index - next_node_num_ / 2;
 
-节点扩展需要依赖多个参数：
+    steering =
+        -max_steer_angle_ +
+        (2 * max_steer_angle_ / (static_cast<double>(next_node_num_) / 2 - 1)) *
+            static_cast<double>(index);
 
-```text
-next_node_num_
-step_size_
-xy_grid_resolution_
-vehicle_param_.wheel_base
-max_steer_angle_
-XYbounds_
-```
-
-如果这些参数异常，例如：
-
-```text
-step_size_ <= 0
-xy_grid_resolution_ <= 0
-wheel_base <= 0
-```
-
-那么后续的运动学计算就可能出现异常。
-
-另外，转向角的离散化计算需要保证分母不为零。
-
-### 3. 修改后的处理
-
-在节点扩展开始时增加合法性检查：
-
-```cpp
-if (!current_node)
-{
-    return nullptr;
-}
-
-if (next_node_num_ < 4 ||
-    next_node_num_ % 2 != 0 ||
-    next_node_index >= next_node_num_ ||
-    step_size_ <= 0.0 ||
-    xy_grid_resolution_ <= 0.0 ||
-    vehicle_param_.wheel_base <= 0.0 ||
-    max_steer_angle_ <= 0.0 ||
-    XYbounds_.size() < 4)
-{
-    ROS_ERROR("Invalid parameters in Next_node_generator");
-    return nullptr;
+    traveled_distance = -step_size_;
 }
 ```
 
-### 4. 节点扩展运动学部分
+这里将候选运动分为两组：
 
-这次排查过程中，还重点检查了车辆运动学积分。
+第一组：
 
-节点扩展的核心逻辑是：
+- 前进。
+    
+- 转向角从负最大转角到正最大转角。
+    
 
-```cpp
-mid_phi = prev_phi + 0.5 * ds * next_kappa;
+第二组：
 
-next_x = prev_x + ds * cos(mid_phi);
+- 倒车。
+    
+- 转向角同样从负最大转角到正最大转角。
+    
 
-next_y = prev_y + ds * sin(mid_phi);
+例如：
 
-next_phi = NormalizeAngle(prev_phi + ds * next_kappa);
+```
+前进：
+左转
+小角度左转
+直行
+小角度右转
+右转
+
+倒车：
+左转
+小角度左转
+直行
+小角度右转
+右转
+```
+
+具体候选数量由 `next_node_num_` 决定。
+
+### 4.2 计算一次扩展的运动长度
+
+代码：
+
+```
+double arc = std::sqrt(2) * xy_grid_resolution_;
+
+const size_t move_steps =
+    std::max<size_t>(1, static_cast<size_t>(arc / step_size_));
 ```
 
 其中：
 
-```text
-ds = traveled_distance / move_steps
+```
+arc = √2 × xy_grid_resolution
 ```
 
-`move_steps` 根据一次动作距离和栅格分辨率确定。
+这是栅格对角线长度。
 
-这意味着：
+由于：
 
-```text
-一次节点动作距离
-    ↓
-拆分成多个小步
-    ↓
-逐步积分车辆运动学
-    ↓
-得到完整的节点轨迹
+```
+static_cast<size_t>(arc / step_size_)
 ```
 
-之前通过 `[MOTION_DEBUG]` 日志检查过：
+会向下取整，因此：
 
-- 每一步的 `ds`；
-- 当前点坐标；
-- 中间航向角；
-- 下一点坐标；
-- 航向角变化量。
-
-从这些日志来看，中点积分的运动学更新是合理的。
-
-**因此，这次并没有为了修复搜索问题而随意更换车辆运动学积分公式。**
-
-这是一个重要结论：搜索问题不一定意味着车辆运动学模型本身存在错误。
-### 5. 节点扩展步数 move_steps 的计算问题
-
-#### 1 相关参数
-
-混合 A* 扩展节点时，需要将一次节点运动距离划分为多个小步，逐步积分计算车辆运动轨迹。
-
-```cpp
-double traveled_distance =
-    next_node->GetDirec() ? step_size_ : -step_size_;
-
-double arc = std::sqrt(2.0) * xy_grid_resolution_;
-
-int move_steps = std::max(
-    1,
-    static_cast<int>(std::ceil(
-        std::abs(traveled_distance) / arc)));
-
-double ds = traveled_distance / move_steps;
-
----
-
-## 七、问题五：ShouldTryAnalyticExpansion() 的安全性和日志问题
-
-### 1. 问题位置
-
-```cpp
-HybridAStar::ShouldTryAnalyticExpansion()
+```
+move_steps = max(1, floor(arc / step_size))
 ```
 
-#### 2. 原来的问题
+一次扩展的实际运动长度为：
 
-这个函数用于判断当前节点是否应该尝试 RS 曲线解析扩展。
-
-判断的主要依据是：
-
-```text
-当前节点到目标节点的距离
-是否小于 shot_distance_
+```
+L = move_steps × step_size
 ```
 
-原来的实现存在两个需要处理的地方：
+例如：
 
-1. 没有充分检查当前节点和目标节点指针；
-2. 搜索过程中可能频繁打印距离日志。
+```
+xy_grid_resolution = 0.5 m
+step_size = 0.2 m
+```
 
-由于这个函数可能在每次节点出队时调用，如果每次都输出日志，会产生大量无效信息。
+计算：
 
-#### 3. 修改后的逻辑
+```
+arc = √2 × 0.5
+    = 0.7071 m
 
-首先进行合法性检查：
+move_steps = floor(0.7071 / 0.2)
+           = 3
 
-```cpp
-if (!current_node ||
-    shot_distance_ <= 0.0 ||
-    !end_node_)
-{
-    return false;
+L = 3 × 0.2
+  = 0.6 m
+```
+
+因此，这次运动扩展实际走 0.6 m。
+
+注意：
+
+一次扩展的长度并不一定等于一个栅格的边长，也不一定等于栅格对角线。
+
+### 4.3 计算车辆曲率
+
+代码：
+
+```
+const double next_kappa =
+    std::tan(steering) / vehicle_param_.wheel_base;
+```
+
+对应车辆运动学关系：
+
+```
+kappa = tan(steering) / wheel_base
+```
+
+其中：
+
+- steering：前轮转向角。
+    
+- wheel_base：车辆轴距。
+    
+- kappa：车辆轨迹曲率。
+    
+
+曲率越大，车辆转弯越急。
+
+### 4.4 生成局部轨迹采样点
+
+代码：
+
+```
+for (size_t i = 0; i < move_steps; ++i) {
+    const double next_x =
+        last_x + traveled_distance * cos(last_phi);
+
+    const double next_y =
+        last_y + traveled_distance * sin(last_phi);
+
+    const double next_phi =
+        NormalizeAngle(last_phi + traveled_distance * next_kappa);
+
+    intermediate_x.push_back(next_x);
+    intermediate_y.push_back(next_y);
+    intermediate_phi.push_back(next_phi);
+    intermediate_kappa.push_back(next_kappa);
+
+    last_x = next_x;
+    last_y = next_y;
+    last_phi = next_phi;
 }
 ```
 
-然后计算距离：
+每次循环：
 
-```cpp
-double dx = current_node->GetX() - end_node_->GetX();
+1. 根据当前航向角计算下一点的位置。
+    
+2. 根据车辆曲率更新航向角。
+    
+3. 保存当前采样点。
+    
+4. 更新位置和航向角，进入下一次运动积分。
+    
 
-double dy = current_node->GetY() - end_node_->GetY();
+其中：
 
-double distance = std::hypot(dx, dy);
+```
+采样间隔 = |traveled_distance| = step_size
 ```
 
-最后判断：
+例如：
 
-```cpp
-return distance <= shot_distance_;
+```
+step_size = 0.2 m
+move_steps = 3
 ```
 
-#### 4. 修改后的意义
+生成：
 
-保证只有当前节点满足解析扩展距离条件时，才尝试 RS 曲线。
+```
+0.0 m：起点
+0.2 m：采样点1
+0.4 m：采样点2
+0.6 m：终点
+```
 
-同时减少无效日志，方便观察真正进入 RS 扩展的节点。
+总共 4 个状态点，3 个运动间隔。
+
+### 4.5 创建下一个搜索节点
+
+代码：
+
+```
+std::shared_ptr<Node3d> next_node =
+    std::shared_ptr<Node3d>(
+        new Node3d(
+            intermediate_x,
+            intermediate_y,
+            intermediate_phi,
+            intermediate_kappa,
+            XYbounds_,
+            planner_open_space_config_));
+
+next_node->SetPre(current_node);
+next_node->SetDirec(traveled_distance > 0.0);
+next_node->SetSteer(steering);
+```
+
+这里非常关键。
+
+`Node3d` 接收的是一整组采样点：
+
+```
+intermediate_x
+intermediate_y
+intermediate_phi
+intermediate_kappa
+```
+
+所以：
+
+**一次普通扩展生成一个 Node3d，而这个 Node3d 内部保存这一次扩展的整段局部轨迹。**
+
+同时：
+
+```
+next_node->SetPre(current_node);
+```
+
+建立父子关系。
+
+搜索过程中可以通过父节点关系回溯整条路径。
 
 ---
 
-## 八、问题六：AnalyticExpansion() 提前记录 RS 成功状态
+## 5. Hybrid A* 的代价是怎么算的？
 
-### 1. 问题位置
+Hybrid A* 通常采用：
 
-```cpp
-HybridAStar::AnalyticExpansion()
+```
+f(n) = g(n) + h(n)
 ```
 
-### 2. 原来的问题
+其中：
 
-RS 曲线解析扩展不是只要计算出一条曲线就代表规划成功。
+- g(n)：从起点到当前节点的累计代价。
+    
+- h(n)：当前节点到目标点的启发式代价。
+    
+- f(n)：用于 OPEN 优先队列排序的总代价。
+    
 
-至少需要完成：
+### 5.1 g(n)：累计实际代价
 
-```text
-计算 RS 曲线
-    ↓
-检查 RS 曲线是否有效
-    ↓
-检查 RS 曲线是否与障碍物碰撞
-    ↓
-将 RS 曲线转换成 Node3d
-    ↓
-正确设置最终节点
-    ↓
-规划成功
+常见代价项包括：
+
+- 行驶距离代价。
+    
+- 倒车惩罚。
+    
+- 前进和倒车切换惩罚。
+    
+- 转向惩罚。
+    
+- 转向变化惩罚。
+    
+- 障碍物相关代价。
+    
+
+例如：
+
+```
+g(next) =
+    g(current)
+    + 距离代价
+    + 倒车惩罚
+    + 换挡惩罚
+    + 转向惩罚
+    + 转向变化惩罚
 ```
 
-原来的代码存在一个状态管理问题：
+注意：
 
-**RS 曲线尚未确认成功装入最终节点时，就提前记录了最后一次成功的 RS 路径。**
+这只是常见 Hybrid A* 代价构成，具体项目是否采用这些代价项，需要检查 `CalculateNodeCost()`。
 
-这可能导致：
+### 5.2 h(n)：启发式代价
 
-```text
-RS 路径记录状态 = 成功
+你的代码中：
 
-但是：
-
-final_node_ = nullptr
+```
+grid_a_star_heuristic_generator_->GenerateDpMap(
+    ex,
+    ey,
+    XYbounds_,
+    obstacles_linesegments_vec_);
 ```
 
-或者最终节点没有正确生成。
+这里生成 DP 栅格启发式地图。
 
-这样就会出现记录状态与实际规划结果不一致的问题。
+它根据：
 
-### 3. 修改后的逻辑
+- 目标位置。
+    
+- 地图边界。
+    
+- 障碍物。
+    
 
-修改后采用以下顺序：
+计算地图中不同位置到目标区域的代价。
 
-```cpp
-// 1. 计算 RS 曲线
-ShortestRSP(...);
+搜索过程中，Hybrid A* 可以查询 DP 地图，获得当前节点对应的启发式代价。
 
-// 2. 检查 RS 曲线
-RSPCheck(...);
+注意：
 
-// 3. 将 RS 曲线装入搜索节点
-auto candidate_final_node =
-    LoadRSPinCS(reeds_shepp_to_check, current_node);
+DP 地图的生成与 Hybrid A* 的运动学搜索是两个不同层级。
 
-// 4. 检查最终节点是否生成成功
-if (!candidate_final_node)
-{
-    return false;
-}
+DP 地图主要提供 h(n)，而 Hybrid A* 通过 Next_node_generator() 生成车辆运动学状态。
 
-// 5. 确认最终节点
-final_node_ = candidate_final_node;
-
-// 6. 最后记录 RS 成功状态
-last_successful_rsp_ = *reeds_shepp_to_check;
-
-has_last_successful_rsp_ = true;
-```
-
-### 4. 修改后的意义
-
-只有当 RS 曲线真正通过检查，并且成功生成最终节点之后，才认为解析扩展成功。
-
-这样：
-
-```text
-has_last_successful_rsp_ == true
-```
-
-就能够更可靠地代表本次 RS 解析扩展确实成功。
+因此不能简单地认为 Hybrid A* 就是二维栅格 A*。
 
 ---
 
-## 九、问题七：RSPCheck() 和 ValidityCheck() 的有效性检查
+## 6. Plan()：完整搜索流程
 
-### 1. 涉及函数
+你提供的 Plan() 代码可以分为以下几个阶段。
 
-```cpp
-HybridAStar::RSPCheck()
-HybridAStar::ValidityCheck()
+### 6.1 初始化
+
+```
+open_set_.clear();
+close_set_.clear();
+open_pq_ = decltype(open_pq_)();
+final_node_ = nullptr;
+has_last_successful_rsp_ = false;
 ```
 
-### 2. RSPCheck() 的作用
+作用：
 
-RS 曲线生成之后，需要检查曲线上的轨迹点是否有效。
+- 清空 OPEN 集合。
+    
+- 清空 CLOSE 集合。
+    
+- 清空优先队列。
+    
+- 清空最终节点。
+    
+- 重置 RS 相关状态。
+    
 
-不是只检查 RS 曲线的终点。
+### 6.2 创建起点和终点
 
-因为车辆可能在曲线中间某个位置发生碰撞。
+```
+start_node_.reset(
+    new Node3d({sx}, {sy}, {sphi}, {0.0},
+               XYbounds_, planner_open_space_config_));
 
-所以需要逐个检查 RS 轨迹采样点。
-
-检查流程：
-
-```text
-获取 RS 曲线轨迹点
-    ↓
-遍历每个轨迹点
-    ↓
-构造单点 Node3d
-    ↓
-调用 ValidityCheck()
-    ↓
-发现碰撞则返回 false
-    ↓
-所有点通过才返回 true
+end_node_.reset(
+    new Node3d({ex}, {ey}, {ephi}, {0.0},
+               XYbounds_, planner_open_space_config_));
 ```
 
-### 3. ValidityCheck() 的作用
+创建起点和终点 Node3d。
 
-它是 Hybrid A* 的基础有效性检查函数。
+随后：
 
-主要检查以下内容：
-
-#### 第一：节点是否为空
-
-```cpp
-if (!node)
-{
-    return false;
-}
+```
+if (!ValidityCheck(start_node_)) return false;
+if (!ValidityCheck(end_node_)) return false;
 ```
 
-#### 第二：轨迹数据是否完整
+检查起点和终点是否满足有效性约束。
 
-需要保证：
+### 6.3 生成 DP 启发式地图
 
-```text
-traversed_x_
-traversed_y_
-traversed_phi_
+```
+grid_a_star_heuristic_generator_->GenerateDpMap(
+    ex,
+    ey,
+    XYbounds_,
+    obstacles_linesegments_vec_);
 ```
 
-采样数量一致。
+根据目标点和障碍物生成 DP 启发式地图。
 
-#### 第三：地图边界检查
+### 6.4 起点进入 OPEN
 
-车辆轨迹不能超出：
+```
+open_set_.emplace(start_node_->GetIndex(), start_node_);
 
-```cpp
-XYbounds_
+open_pq_.emplace(
+    start_node_->GetIndex(),
+    start_node_->GetCost());
 ```
 
-#### 第四：障碍物碰撞检查
+起点进入 OPEN 集合和优先队列。
 
-根据每个轨迹采样点的：
+### 6.5 从 OPEN 中取出当前节点
 
-```text
-x
-y
-phi
+```
+while (!open_pq_.empty()) {
+    const std::string current_id = open_pq_.top().first;
+
+    open_pq_.pop();
+
+    std::shared_ptr<Node3d> current_node =
+        open_set_[current_id];
 ```
 
-计算车辆外接矩形：
+从优先队列中取出当前代价最小的节点。
 
-```cpp
-Node3d::GetBoundingBox(...)
+### 6.6 尝试 RS 解析扩展
+
 ```
+if (ShouldTryAnalyticExpansion(current_node)) {
+    ++analytic_expansion_num;
 
-然后与障碍物线段进行相交或重叠检查：
-
-```cpp
-bounding_box.HasOverlap(linesegment)
-```
-
-### 4. 修改后的意义
-
-避免无效轨迹进入 OPEN 集。
-
-同时保证 RS 曲线和普通栅格扩展使用一致的碰撞检测逻辑。
-
-需要注意：
-
-**这里的碰撞检测障碍物，与 RViz 中电围栏的显示线不是同一个概念。**
-
-不要因为显示围栏需要闭合或者保持开放，就随意修改这里的障碍物线段构造方式。
-
-本次保留了原有障碍物顶点按相邻点生成线段的处理方式，没有擅自给所有线段增加首尾闭合边。
-
----
-
-## 十、问题八：LoadRSPinCS() 的最终节点生成
-
-### 1. 问题位置
-
-```cpp
-HybridAStar::LoadRSPinCS()
-```
-
-### 2. 函数作用
-
-这个函数负责把 RS 曲线转换成 Hybrid A* 能够使用的节点。
-
-它需要完成：
-
-1. 获取 RS 曲线上的 X、Y、phi、kappa；
-2. 构造新的 Node3d；
-3. 设置当前节点为前驱节点；
-4. 根据 RS 曲线的最后一段确定最终行驶方向；
-5. 根据曲率确定最终转向状态；
-6. 把最终节点放入 CLOSED 集；
-7. 返回最终节点。
-
-### 3. 方向判断
-
-RS 曲线可能包含前进和倒车段。
-
-因此不能直接把 RS 曲线整体看作前进或者倒车。
-
-修改后的逻辑保留了从最后一段有效运动方向确定最终方向的处理方式：
-
-```cpp
-for (int i = static_cast<int>(segs_lengths.size()) - 1;
-     i >= 0;
-     --i)
-{
-    if (std::abs(segs_lengths[i]) > 1e-6)
-    {
-        final_direction = segs_lengths[i] > 0.0;
+    if (AnalyticExpansion(current_node)) {
         break;
     }
 }
 ```
 
-### 4. 转向状态
+这里是整个算法的重要部分。
 
-根据最终曲率计算转向角：
+每当搜索到一个符合条件的普通搜索节点，就尝试通过 RS 曲线直接连接目标点。
 
-```cpp
-final_steering =
-    std::atan(kappas.back() * vehicle_param_.wheel_base);
+RS 解析扩展的目标是：
+
+```
+当前搜索节点
+      ↓
+RS 曲线
+      ↓
+目标节点
 ```
 
-然后设置：
+如果成功：
 
-```cpp
-end_node->SetDirec(final_direction);
-
-end_node->SetSteer(final_steering);
+```
+AnalyticExpansion(current_node) == true
 ```
 
-### 5. 修改后的意义
+就直接跳出搜索循环。
 
-保证 RS 曲线生成的最终节点具有正确的前驱关系、方向和转向状态，能够被后续的路径回溯逻辑正确使用。
+如果失败：
+
+继续普通 Hybrid A* 节点扩展。
+
+### 6.7 普通运动学扩展
+
+```
+close_set_.emplace(
+    current_node->GetIndex(),
+    current_node);
+
+for (size_t i = 0; i < next_node_num_; ++i) {
+    auto next_node =
+        Next_node_generator(current_node, i);
+
+    if (next_node == nullptr) continue;
+
+    if (close_set_.find(next_node->GetIndex())
+        != close_set_.end()) continue;
+
+    if (!ValidityCheck(next_node)) continue;
+
+    if (open_set_.find(next_node->GetIndex())
+        == open_set_.end()) {
+
+        CalculateNodeCost(current_node, next_node);
+
+        open_set_.emplace(
+            next_node->GetIndex(), next_node);
+
+        open_pq_.emplace(
+            next_node->GetIndex(),
+            next_node->GetCost());
+    }
+}
+```
+
+这个阶段：
+
+1. 当前节点进入 CLOSE。
+    
+2. 生成多个不同转向和行驶方向的候选节点。
+    
+3. 检查节点是否为空。
+    
+4. 检查节点是否已经访问。
+    
+5. 检查节点是否碰撞或越界。
+    
+6. 计算候选节点代价。
+    
+7. 将有效节点加入 OPEN。
+    
+
+然后继续下一轮搜索。
 
 ---
 
-## 十一、问题九：Plan() 中搜索统计重复累计
+## 7. Reed-Shepp（RS）解析曲线是什么？
 
-### 1. 问题位置
+RS 曲线是一种考虑车辆最小转弯半径、允许前进和倒车的运动学路径。
 
-```cpp
-HybridAStar::Plan()
+它可以由以下运动段组合构成：
+
+- L：左转弧线。
+    
+- R：右转弧线。
+    
+- S：直线。
+    
+
+例如：
+
+```
+RSR
 ```
 
-### 2. 原来的问题
+表示：
 
-在搜索过程中，需要统计：
-
-- 节点生成次数；
-- 节点生成耗时；
-- 碰撞检测耗时；
-- 启发式计算耗时；
-- OPEN 插入次数；
-- OPEN 更新次数；
-- CLOSED 跳过次数。
-
-排查过程中发现，原来的节点生成统计存在重复累计的问题。
-
-例如同一次节点生成调用，可能出现类似：
-
-```cpp
-next_node_gen_num++;
-
-next_node_gen_time += elapsed_time;
-
-next_node_gen_num++;
-
-next_node_gen_time += elapsed_time;
+```
+右转 → 直行 → 右转
 ```
 
-这样一次节点生成被统计成两次。
+每一段还可能是前进或倒车。
 
-### 3. 修改后的处理
+你之前的日志中出现：
 
-保证一次函数调用只统计一次：
+```
+Reed-Shepp path selected:
+pattern = RSR
+total_length = 2.991 m
 
-```cpp
-auto next_node = Next_node_generator(
-    current_node,
-    next_node_index);
-
-next_node_gen_num++;
-
-next_node_gen_time += elapsed_time;
+RS segments:
+R backward 0.252 m
+S backward 2.629 m
+R backward 0.110 m
 ```
 
-碰撞检测和启发式计算也分别统计一次。
+说明本次选中的 RS 曲线由三段倒车运动组成。
 
-### 4. 修改后的意义
+RS 曲线的优点：
 
-统计结果更加准确。
+- 可以快速连接两个车辆姿态。
+    
+- 考虑车辆转弯半径。
+    
+- 支持前进和倒车组合。
+    
+- 能够减少普通搜索需要扩展的节点数量。
+    
 
-尤其是在后续优化搜索效率时，可以更可靠地分析：
+但是：
 
-```text
-节点生成耗时
-碰撞检测耗时
-启发式计算耗时
-OPEN 集更新次数
-```
-
-否则统计数据本身不准确，就无法判断算法真正的性能瓶颈。
+**RS 曲线本身不保证一定无碰撞，必须经过有效性和碰撞检查。**
 
 ---
 
-## 十二、Plan() 的完整搜索流程梳理
+## 8. LoadRSPinCS()：RS 终点如何进入搜索结构？
 
-经过本次修改，整个 Hybrid A* 搜索过程可以理解为以下流程。
+你的代码：
 
-```text
-输入起点、终点、边界、障碍物
-              |
-              v
-       检查输入参数
-              |
-              v
-       清空历史搜索状态
-              |
-              v
-       构造起点 Node3d
-              |
-              v
-       构造终点 Node3d
-              |
-              v
-       检查起点和终点有效性
-              |
-              v
-       生成 DP 启发式地图
-              |
-              v
-       起点放入 OPEN 集
-              |
-              v
-       从 OPEN 集取出 f 最小节点
-              |
-              v
-       检查队列记录是否过期
-              |
-              v
-       是否满足 RS 尝试条件？
-          /           \
-        是             否
-        |               |
-        v               |
-   尝试 RS 曲线         |
-        |               |
-   RS 是否成功？        |
-      /    \            |
-    是      否          |
-    |        |          |
-    v        +----------+
- 规划结束               |
-                       v
-                 当前节点放入 CLOSED
-                       |
-                       v
-                 遍历所有运动动作
-                       |
-                       v
-                 生成下一个节点
-                       |
-                       v
-                 检查节点是否有效
-                       |
-                       v
-                 计算 g、h、f 代价
-                       |
-                       v
-                 节点是否在 OPEN？
-                    /       \
-                  否         是
-                  |           |
-                  v           v
-                插入       比较新旧 g
-                              |
-                       新路径是否更优？
-                          /       \
-                        是         否
-                        |           |
-                        v           v
-                  更新节点和版本   保留旧节点
-                        |
-                        v
-                  重新加入优先队列
-                        |
-                        v
-                  继续搜索
+```
+std::shared_ptr<Node3d> HybridAStar::LoadRSPinCS(
+    const std::shared_ptr<ReedSheppPath> reeds_shepp_to_end,
+    std::shared_ptr<Node3d> current_node) {
+
+    std::shared_ptr<Node3d> end_node =
+        std::shared_ptr<Node3d>(
+            new Node3d(
+                reeds_shepp_to_end->x,
+                reeds_shepp_to_end->y,
+                reeds_shepp_to_end->phi,
+                reeds_shepp_to_end->kappa,
+                XYbounds_,
+                planner_open_space_config_));
+
+    end_node->SetPre(current_node);
+
+    close_set_.emplace(
+        end_node->GetIndex(), end_node);
+
+    return end_node;
+}
 ```
 
-这里最重要的逻辑是：
+这里：
 
-```text
-生成节点
-   ↓
-有效性检查
-   ↓
-计算代价
-   ↓
-OPEN 集查重
-   ↓
-发现更优路径则更新
-   ↓
-优先队列重新入队
-```
+1. 从 RS 路径中取出 x、y、phi、kappa。
+    
+2. 创建 RS 终点 Node3d。
+    
+3. 设置父节点为当前搜索节点。
+    
+4. 将 RS 终点节点加入 CLOSE。
+    
+5. 返回 RS 终点节点。
+    
 
-这才是正常的 Hybrid A* 搜索过程。
+这里需要注意：
+
+RS 路径本身可能包含一整组轨迹采样点。
+
+但仅从这个函数看，不能完全确认 RS 的全部轨迹点是如何保存到最终节点中的。
+
+还需要结合：
+
+- Node3d 构造函数。
+    
+- ReedSheppPath 的数据结构。
+    
+- AnalyticExpansion() 中的路径赋值逻辑。
+    
+
+才能确认 RS 轨迹是否完整保留。
 
 ---
 
-## 十三、TrajCost() 与 CalculateNodeCost() 的关系
+## 9. RS 失败后，普通搜索会不会输出路径？
 
-为了避免后续再混淆，需要把代价计算的几个概念单独记录下来。
+这是理解你当前代码最重要的地方之一。
 
-### 1. g：已经走过的路径代价
+答案：
 
-```cpp
-next_node->SetTrajCost(
-    current_node->GetTrajCost() +
-    TrajCost(current_node, next_node));
+__RS 失败后，普通 Hybrid A_ 会继续搜索，但按照目前提供的 Plan() 代码，它不会直接把普通搜索路径作为最终泊车路径输出。_*
+
+流程：
+
+```
+起点
+  ↓
+进入 OPEN
+  ↓
+取出当前节点
+  ↓
+尝试 RS
+  ↓
+RS 成功？
+  ├── 是
+  │    ↓
+  │  设置 final_node_
+  │    ↓
+  │  跳出搜索循环
+  │
+  └── 否
+       ↓
+     当前节点进入 CLOSE
+       ↓
+     Next_node_generator()
+       ↓
+     生成普通搜索节点
+       ↓
+     计算代价
+       ↓
+     新节点进入 OPEN
+       ↓
+     继续搜索
+       ↓
+     再次尝试 RS
 ```
 
-其中：
+### 9.1 RS 多次失败，但后续成功
 
-```text
-g(next) = g(current) + 当前动作代价
+例如：
+
+```
+第1轮：RS失败
+第2轮：RS失败
+第3轮：RS失败
+第4轮：RS失败
+第5轮：RS成功
 ```
 
-动作代价包括：
+那么：
 
-- 前进行驶代价；
-- 倒车行驶代价；
-- 前进与倒车切换惩罚；
-- 转向惩罚；
-- 转向变化惩罚。
+- 前四轮进行普通 Hybrid A* 搜索。
+    
+- 第五轮找到可行 RS 连接。
+    
+- 规划成功。
+    
+- 输出完整路径。
+    
 
-### 2. h：启发式代价
+### 9.2 RS 始终失败
 
-```cpp
-double optimal_path_cost =
-    HoloObstacleHeuristic(next_node);
+如果：
 
-optimal_path_cost *= heuristic_weight_;
-
-next_node->SetHeuCost(optimal_path_cost);
+```
+while (!open_pq_.empty())
 ```
 
-这里通过 DP 启发式地图计算当前节点到目标的估计代价。
+最终搜索结束，而：
 
-### 3. f：综合搜索代价
-
-通常：
-
-```text
-f = g + h
+```
+final_node_ == nullptr
 ```
 
-OPEN 集按照综合代价进行排序。
+那么：
 
-### 4. 本次修改的重点
-
-之前的 `TrajCost()` 把轨迹采样点数量和实际运动距离混淆，导致 g 值不准确。
-
-修复后：
-
-```text
-实际运动距离
-    ↓
-计算前进或倒车基础代价
-    ↓
-加上换挡惩罚
-    ↓
-加上转向相关惩罚
-    ↓
-得到当前动作代价
-    ↓
-累加得到新的 g
+```
+if (final_node_ == nullptr) {
+    return false;
+}
 ```
 
-这样 g 值的物理意义更加清楚。
+整个规划失败。
+
+也就是说：
+
+**普通搜索扩展了很多节点，并不代表最终已经有一条可输出的泊车路径。**
+
+当前代码需要成功建立 RS 解析连接，才能走到最终路径输出。
 
 ---
 
-## 十四、GetResult()：搜索成功后如何生成完整轨迹？
+## 10. GetResult()：最终路径如何回溯？
 
-### 1. 函数位置
+你的代码核心：
 
-```cpp
-HybridAStar::GetResult()
+```
+std::shared_ptr<Node3d> current_node = final_node_;
+
+while (current_node->GetPreNode() != nullptr) {
+
+    std::vector<double> x = current_node->GetXs();
+    std::vector<double> y = current_node->GetYs();
+    std::vector<double> phi = current_node->GetPhis();
+    std::vector<double> kappa = current_node->GetKappas();
+
+    std::reverse(x.begin(), x.end());
+    std::reverse(y.begin(), y.end());
+    std::reverse(phi.begin(), phi.end());
+    std::reverse(kappa.begin(), kappa.end());
+
+    x.pop_back();
+    y.pop_back();
+    phi.pop_back();
+    kappa.pop_back();
+
+    hybrid_a_x.insert(
+        hybrid_a_x.end(), x.begin(), x.end());
+
+    hybrid_a_y.insert(
+        hybrid_a_y.end(), y.begin(), y.end());
+
+    hybrid_a_phi.insert(
+        hybrid_a_phi.end(), phi.begin(), phi.end());
+
+    hybrid_a_kappa.insert(
+        hybrid_a_kappa.end(), kappa.begin(), kappa.end());
+
+    current_node = current_node->GetPreNode();
+}
 ```
 
-### 2. 作用
+这个函数不是重新规划路径，而是把已经建立好的父子节点链还原成完整轨迹。
 
-Hybrid A* 搜索成功后，`final_node_` 只代表最终节点。
+回溯关系：
 
-真正的完整路径需要沿着前驱节点不断回溯。
-
-```text
+```
 final_node_
     ↓
-GetPreNode()
+RS 终点节点
     ↓
-前一个节点
+普通搜索节点
     ↓
-继续回溯
+普通搜索节点
+    ↓
+普通搜索节点
     ↓
 start_node_
 ```
 
-得到节点链后，需要反转顺序：
+每个节点保存一段局部轨迹。
 
-```text
-起点 → 中间节点 → 终点
+回溯时：
+
+1. 获取当前节点的局部轨迹。
+    
+2. 将轨迹反转，使其变成从父节点到当前节点的顺序。
+    
+3. 删除重复的父节点位置。
+    
+4. 拼接到最终轨迹数组。
+    
+5. 沿父节点继续回溯。
+    
+6. 最后补上起点。
+    
+
+这样就得到从起点到终点的完整路径。
+
+注意：
+
+```
+std::reverse(...)
 ```
 
-### 3. 轨迹拼接问题
+是对输出路径点顺序进行反转，不代表车辆前进或倒车。
 
-每个节点都保存了自身的轨迹采样点。
-
-但是后续节点的第一个采样点通常就是前驱节点的位置。
-
-如果每个节点都从第一个点开始拼接，就会造成重复点。
-
-因此：
-
-```text
-第一个节点：保留全部轨迹点
-
-后续节点：跳过第一个点
-```
-
-### 4. 修改后的意义
-
-保证最终输出轨迹连续，并避免节点连接位置重复。
+车辆的运动方向需要看节点的 direction 信息或轨迹数据。
 
 ---
 
-## 十五、TrajectoryPartition() 和 PathPartition()
+## 11. 普通 Hybrid A* 和 RS 的区别
 
-这两个函数主要负责对最终轨迹进行方向分段。
+|对比项|普通 Hybrid A* 扩展|RS 解析扩展|
+|---|---|---|
+|作用|在搜索空间中逐步寻找连接位置|尝试直接连接当前节点和目标点|
+|生成方式|Next_node_generator()|Reed-Shepp 曲线计算|
+|运动约束|根据车辆运动学模型生成|根据最小转弯半径等约束生成|
+|运动方向|前进或倒车|支持前进和倒车组合|
+|轨迹点|一次扩展包含多个采样点|一条解析曲线包含多个采样点|
+|搜索作用|产生新的搜索节点|尝试完成最终连接|
+|失败后|继续普通搜索|等待后续节点再次尝试|
 
-### 1. TrajectoryPartition()
+可以这样理解：
 
-根据轨迹点的行驶方向变化，将轨迹分成不同段。
+```
+普通 Hybrid A*：
+负责在搜索空间中寻找合适的连接位置。
+
+RS：
+负责尝试从这个位置直接连接终点。
+```
+
+---
+
+## 12. 结合当前代码，完整算法流程
+
+```
+输入：
+起点车辆姿态
+目标车辆姿态
+地图边界
+障碍物信息
+        |
+        v
+创建起点和终点 Node3d
+        |
+        v
+检查起点和终点有效性
+        |
+        v
+生成 DP 栅格启发式地图
+        |
+        v
+起点进入 OPEN
+        |
+        v
+OPEN 是否为空？
+   |             |
+   否            是
+   |             |
+   v             v
+取出当前节点   规划失败
+   |
+   v
+是否尝试 RS？
+   |
+   v
+RS 解析扩展
+   |
+   +----------------+
+   |                |
+ RS成功           RS失败
+   |                |
+   v                v
+设置final_node_  当前节点进入CLOSE
+   |                |
+   v                v
+跳出搜索循环     Next_node_generator()
+   |                |
+   |                v
+   |             生成多个候选节点
+   |                |
+   |                v
+   |             碰撞检查、边界检查
+   |                |
+   |                v
+   |             计算节点代价
+   |                |
+   |                v
+   |             有效节点进入OPEN
+   |                |
+   |                v
+   |             返回搜索循环
+   |
+   v
+GetResult()
+   |
+   v
+沿父节点回溯
+   |
+   v
+拼接普通搜索轨迹和RS轨迹
+   |
+   v
+输出最终泊车路径
+```
+
+---
+
+## 14. 当前算法设计中需要重点关注的问题
+
+### 14.1 RS 是否只要可行就立即终止？
+
+你的 Plan() 中：
+
+```
+if (AnalyticExpansion(current_node)) {
+    break;
+}
+```
+
+说明只要某次 RS 成功，就直接结束搜索。
+
+这意味着当前代码并没有看到：
+
+- 继续搜索其他连接位置。
+    
+- 比较多个 RS 成功方案的总代价。
+    
+- 比较普通搜索路径与 RS 路径的最终总代价。
+    
+
+因此，这种设计更接近：
+
+**找到第一个满足条件的 RS 连接就结束，而不是搜索所有可行方案后选择全局最优路径。**
+
+### 14.2 RS 失败是否可以使用普通搜索路径兜底？
+
+当前代码没有看到普通搜索路径直接作为最终结果输出的逻辑。
+
+可以考虑增加兜底方案：
+
+- RS 成功：输出 RS 连接路径。
+    
+- RS 失败：如果普通搜索到达目标容差范围内，尝试直接以普通搜索路径作为结果。
+    
+
+但需要额外设计：
+
+- 目标位置容差。
+    
+- 目标航向角容差。
+    
+- 车辆运动学约束检查。
+    
+- 完整轨迹碰撞检查。
+    
+- 终点连接与路径回溯逻辑。
+    
+
+不能直接把 CLOSE 集合中的任意节点当作最终路径。
+
+### 14.3 轨迹采样间隔与碰撞检测
+
+当前 Next_node_generator() 中：
+
+```
+step_size_
+```
+
+同时控制运动积分步长和轨迹采样间隔。
+
+采样间隔过大，可能漏掉两个采样点之间的障碍物碰撞。
+
+因此需要结合：
+
+- 车辆尺寸。
+    
+- 障碍物尺寸。
+    
+- 地图分辨率。
+    
+- 采样步长。
+    
+- 碰撞检测方式。
+    
+
+确定合适的采样精度。
+
+---
+
+## 15. 一句话总结
+
+Hybrid A* 泊车算法可以理解为：
+
+**利用车辆运动学模型生成前进、倒车和不同转向的候选搜索节点，通过 OPEN/CLOSE 集合和代价函数不断搜索，同时利用二维 DP 栅格地图提供启发式代价，并在搜索过程中反复尝试 Reed-Shepp 解析曲线连接终点；一旦 RS 连接成功，就通过父节点回溯和局部轨迹拼接，输出完整泊车路径。**
+
+当前这份代码的关键特点：
+
+1. 一个搜索节点可以保存一整段局部轨迹采样点。
+    
+2. 轨迹采样点不等于搜索节点。
+    
+3. 一次普通扩展生成一个候选 Node3d。
+    
+4. `step_size_` 控制局部轨迹采样间隔。
+    
+5. `xy_grid_resolution_` 控制地图栅格大小，并参与计算一次扩展的长度。
+    
+6. DP 地图提供启发式代价，不等于 Hybrid A* 本身按照二维栅格逐格搜索。
+    
+7. 普通搜索负责寻找合适的 RS 连接位置。
+    
+8. 当前代码依赖 RS 成功建立最终连接；如果始终失败，规划最终返回失败。
+
+---
+
+## 16. 本轮代码更新：Plan() 中 OPEN 节点的重复状态处理
+
+> **重点：旧版只接受某个离散索引第一次进入 OPEN 时的路径；新版允许同一个 OPEN 索引找到更低代价的路径后，更新该状态对应的节点。**
+>
+> 这里说的“同一个节点”，准确含义是 **`GetIndex()` 得到相同离散索引的搜索状态**，不是两个 `Node3d` C++ 对象必须是同一个对象。
+
+### 16.1 `open_set_.find()` 判断的是什么？
+
+代码：
+
+```cpp
+if (open_set_.find(next_node->GetIndex()) == open_set_.end()) {
+    // OPEN 中没有这个离散索引
+}
+```
+
+- `next_node` 是本轮 `Next_node_generator()` 新创建出来的候选 `Node3d` 对象。
+- `next_node->GetIndex()` 是该节点的离散状态索引。
+- `open_set_` 保存当前已经发现、尚未从 OPEN 中取出处理的搜索状态。
+- `find()` 找不到该索引时返回 `open_set_.end()`。
+
+因此，这个判断不是在问“是否创建了一个新对象”，而是在问：
+
+**这个候选节点对应的离散搜索状态，当前是否已经存在于 OPEN 集合中？**
+
+同一个离散状态可能由不同父节点、不同运动扩展再次生成。即使生成了新的 `Node3d` 对象，也可能与 OPEN 中已有节点具有相同的 `GetIndex()`。
+
+### 16.2 旧版为什么会丢掉更优路径？
+
+旧版的核心逻辑：
+
+```cpp
+if (open_set_.find(next_node->GetIndex()) == open_set_.end()) {
+    CalculateNodeCost(current_node, next_node);
+    open_set_.emplace(next_node->GetIndex(), next_node);
+    open_pq_.push({next_node->GetIndex(), next_node->GetCost()});
+}
+```
+
+旧版只有在索引不存在时才计算并插入节点。如果相同索引已经在 OPEN 中，整个 `if` 不执行，也就不会比较新旧路径代价。
 
 例如：
 
-```text
-前进 → 前进 → 前进 → 倒车 → 倒车 → 前进
+| 第几次到达状态 C | 到达路径 | 代价 | 旧版处理 |
+|---|---|---:|---|
+| 第一次 | A → C | 100 | C 不在 OPEN，加入 |
+| 第二次 | B → C | 80 | C 已在 OPEN，直接跳过 |
+| 第三次 | D → C | 60 | C 已在 OPEN，直接跳过 |
+
+最终旧版仍保留代价为 100 的那条路径。它不是无限重复插入，而是**相同索引在 OPEN 中只保留第一次插入的节点，不更新后续更优路径**。
+
+### 16.3 新版如何更新 OPEN 中的更优路径？
+
+新版逻辑可以概括为：
+
+```cpp
+auto open_iter = open_set_.find(next_node->GetIndex());
+
+if (open_iter == open_set_.end()) {
+    // 情况一：索引不在 OPEN 中，作为新状态加入
+} else {
+    // 情况二：索引已经在 OPEN 中，比较新旧路径代价
+    if (next_node->GetTrajCost() + 1e-6 <
+        open_iter->second->GetTrajCost()) {
+        // 新路径更优，替换 OPEN 中保存的节点
+    }
+}
 ```
 
-分段结果：
+新版的行为：
 
-```text
-第 1 段：前进
+| 情况 | 新版处理 |
+|---|---|
+| OPEN 中没有相同索引 | 插入新节点 |
+| OPEN 中有相同索引，新路径代价更高或相等 | 保留原节点 |
+| OPEN 中有相同索引，新路径代价更低 | 用新节点替换原节点，并重新入队 |
 
-第 2 段：倒车
+例如 C 的路径代价从 100 改进到 80，再改进到 60，OPEN 中最终保存的是代价 60 对应的节点。
 
-第 3 段：前进
+**为什么要这样做？**  
+因为同一个离散状态可能有多条到达路径。若只保留第一次到达的路径，可能错过代价更低的路径，影响搜索结果和搜索效率。
+
+### 16.4 `GetTrajCost()` 与 `GetCost()` 不要混淆
+
+当前讨论的新版代码中：
+
+- `GetTrajCost()` 用于比较两条到达相同 OPEN 状态的路径代价，判断是否值得替换。
+- `GetCost()` 用于优先队列排序，代表队列中用于决定先扩展哪个节点的代价值（通常对应 `f=g+h`，具体仍以项目 `GetCost()` 实现为准）。
+
+**一个负责判断“新路径是否更好”，另一个负责决定“下一个先扩展谁”。** 不要把二者当成同一个量。
+
+### 16.5 新版仍然没有重新打开 CLOSED 节点
+
+搜索过程中还有类似判断：
+
+```cpp
+if (close_set_.find(next_node->GetIndex()) != close_set_.end()) {
+    continue;
+}
 ```
 
-### 2. PathPartition()
+这表示如果该索引已经在 CLOSED 中，就跳过这个候选节点。
 
-进一步将轨迹点组织成 Path 结构。
+所以本轮 OPEN 更新的范围是：
 
-每个 PathPoint 包含：
+- **可以更新仍在 OPEN 中的相同索引状态；**
+- **不会重新打开已经进入 CLOSED 的状态。**
 
-```text
-x
-y
-phi
-kappa
-s
+这不是完整的“OPEN 和 CLOSED 都允许改进并重新扩展”机制。是否需要重新打开 CLOSED，要结合启发式函数的一致性、代价定义和算法设计进一步判断，不能仅凭 OPEN 更新就认为 CLOSED 也会更新。
+
+---
+
+## 17. 本轮代码更新：优先队列版本号与过期条目跳过
+
+> **重点：`priority_queue` 不方便原地修改已经入队的旧条目。版本号用于识别旧条目是否已经过期。**
+
+### 17.1 为什么需要版本号？
+
+假设状态 C 第一次以代价 100 入队，后来发现更优路径，C 被更新为代价 80。
+
+`open_set_` 可以替换成新节点，但优先队列中原来代价 100 的旧条目仍然存在。标准 `priority_queue` 不提供方便的任意元素删除或原地修改接口。
+
+因此采用“惰性删除”：
+
+1. 更新 `open_set_` 中保存的节点；
+2. 为这个索引增加版本号；
+3. 把新版本重新压入优先队列；
+4. 旧条目暂时留在队列里；
+5. 旧条目以后出队时，通过版本号识别并跳过。
+
+### 17.2 版本号如何生成和保存？
+
+典型代码：
+
+```cpp
+const uint64_t next_version =
+    ++open_version_[next_node->GetIndex()];
+
+QueueEntry next_entry;
+next_entry.id = next_node->GetIndex();
+next_entry.cost = next_node->GetCost();
+next_entry.version = next_version;
+
+open_pq_.push(next_entry);
 ```
 
 其中：
 
-- `x、y`：位置；
-- `phi`：航向角；
-- `kappa`：曲率；
-- `s`：路径累计距离。
+- `open_version_[id]`：记录某个离散索引当前有效的版本号。
+- `++open_version_[id]`：该索引版本号加一。
+- `next_entry.version = next_version`：把当前版本号复制到本次入队条目。
+- `QueueEntry`：优先队列中的条目，包含 `id`、`cost`、`version`。
 
-### 3. 本次处理重点
+例如：
 
-保留原有方向分段逻辑，增加必要的输入检查，避免输入数据为空、长度不一致或者输出指针为空时发生异常。
+| 操作 | `open_version_[C]` | 队列条目 |
+|---|---:|---|
+| C 第一次入队 | 1 | `(C, 100, 1)` |
+| C 被更优路径更新 | 2 | `(C, 80, 2)` |
+| C 再次被更新 | 3 | `(C, 60, 3)` |
 
-注意：
+此时队列可能同时保留 C 的三个条目，但只有版本 3 是当前有效版本。
 
-这里的路径方向分段，与控制层最终如何将方向转换成 `1`、`-1`，属于不同环节。
+### 17.3 出队时如何识别过期条目？
 
-不能把 Hybrid A* 内部的 `bool direction` 和控制层的整数方向值直接混为一谈。
-
----
-
-## 十六、本次没有随意修改的内容
-
-这部分也很重要。
-
-排查过程中，不是所有看起来可疑的代码都应该修改。
-
-以下内容经过检查后，没有为了修复当前问题而随意改变。
-
-### 1. 车辆运动学中点积分公式
-
-保留：
+典型检查：
 
 ```cpp
-mid_phi = prev_phi + 0.5 * ds * next_kappa;
+auto version_iter = open_version_.find(entry.id);
 
-next_x = prev_x + ds * cos(mid_phi);
-
-next_y = prev_y + ds * sin(mid_phi);
-
-next_phi = NormalizeAngle(prev_phi + ds * next_kappa);
+if (version_iter == open_version_.end() ||
+    entry.version != version_iter->second) {
+    continue;
+}
 ```
 
-原因：此前通过运动日志检查过，积分过程基本合理。
+解释：
 
-### 2. DP 启发式地图调用方式
+- 如果索引已经没有版本记录，跳过；
+- 如果队列条目的版本号与当前版本号不一致，说明它是旧条目，跳过；
+- 只有版本一致的条目才有资格继续参与后续搜索处理。
 
-保留：
+**版本号不是车辆状态本身，也不是节点运动次数。它是优先队列条目的有效性标记。**
+
+### 17.4 版本号与 OPEN 更新的配合关系
+
+```text
+发现更优路径
+    ↓
+替换 open_set_ 中的节点
+    ↓
+该索引版本号 +1
+    ↓
+将新版本条目压入 open_pq_
+    ↓
+旧条目以后出队
+    ↓
+版本不匹配，continue 跳过
+```
+
+因此：
+
+- `open_set_` 保存当前索引对应的有效节点；
+- `open_pq_` 可能同时保存同一索引的多个历史条目；
+- `open_version_` 用来判断哪个队列条目仍然有效。
+
+---
+
+## 18. `node3d.cpp` 的作用：定义和管理 Hybrid A* 搜索节点
+
+> **重点：`node3d.cpp` 不负责决定搜索往哪里走，而是负责描述每个搜索状态、保存运动扩展轨迹，并生成用于 OPEN/CLOSED 去重的离散索引。**
+
+### 18.1 Node3d 是什么？
+
+一次普通 Hybrid A* 运动扩展会生成一个候选 `Node3d`。它代表车辆完成这次运动扩展后的终点状态，同时可以保存从父节点到该终点之间的局部轨迹采样点。
+
+需要严格区分：
+
+- 地图栅格：描述环境的离散单元；
+- 搜索节点 Node3d：代表一个离散化的车辆运动学搜索状态；
+- 轨迹采样点：描述车辆在一次运动扩展过程中的中间位置和姿态。
+
+**一个 Node3d 不一定只保存一个坐标点，它可以保存一整段局部轨迹；但这段轨迹中的每个采样点并不因此成为独立搜索节点。**
+
+### 18.2 当前文件中主要管理哪些信息？
+
+结合当前提供的 `node3d.cpp`，涉及：
+
+| 数据 | 作用 |
+|---|---|
+| `x_`, `y_` | 当前节点终点位置 |
+| `phi_` | 当前节点终点航向角 |
+| `kappa_` | 当前节点终点曲率 |
+| `x_grid_`, `y_grid_`, `phi_grid_` | 位置和航向的离散栅格编号 |
+| `direction_` | 前进/倒车状态 |
+| `steering_` | 当前转向角 |
+| `index_` | 节点离散状态索引 |
+| `traversed_x_` 等数组 | 当前节点保存的局部轨迹采样点 |
+| `traj_cost_` | 到达当前节点的轨迹代价 |
+| 父节点指针 | 用于搜索路径回溯（相关接口/成员在头文件中定义） |
+
+### 18.3 构造函数的区别
+
+当前代码有三类构造方式，需要区分。
+
+#### A. 只保存单点几何状态的构造函数
 
 ```cpp
-grid_a_star_heuristic_generator_->CheckDpMap(
-    next_node->GetX(),
-    next_node->GetY());
+Node3d::Node3d(double x, double y, double phi, double kappa) {
+    x_ = x;
+    y_ = y;
+    phi_ = phi;
+    kappa_ = kappa;
+}
 ```
 
-本次主要处理的是节点管理、代价和搜索状态，而不是重新设计 DP 启发式算法。
+这个构造函数只给 `x_`、`y_`、`phi_`、`kappa_` 赋值。从这段函数本身看，它没有计算栅格，也没有调用 `UpdateIndex()`。
 
-### 3. RS 曲线生成算法
+因此不能仅凭这个构造函数就认为节点索引已经完成初始化。
 
-没有直接重写 Reed-Shepp 曲线生成算法。
+#### B. 带地图边界和配置的单点构造函数
 
-主要修复的是：
+```cpp
+Node3d::Node3d(double x, double y, double phi, double kappa,
+               const std::vector<double>& XYbounds,
+               const PlannerOpenSpaceConfig& open_space_conf)
+```
 
-- RS 尝试条件；
-- RS 轨迹有效性检查；
-- RS 最终节点生成；
-- RS 成功状态记录。
+它主要完成：
 
-### 4. 障碍物线段的首尾闭合
+1. 检查 `XYbounds` 和栅格分辨率；
+2. 保存位置、航向和曲率；
+3. 将航向角归一化到 `[-π, π)`；
+4. 计算 `x_grid_`、`y_grid_`、`phi_grid_`；
+5. 将单个状态写入 `traversed_x_`、`traversed_y_`、`traversed_phi_`、`traversed_kappa_`；
+6. 调用 `UpdateIndex()` 生成索引。
 
-没有擅自把所有障碍物线段闭合。
+#### C. 接收完整轨迹数组的构造函数
 
-因为实际项目中，障碍物边界和 RViz 电围栏显示线可能具有不同的数据语义。
+```cpp
+Node3d::Node3d(
+    const std::vector<double>& traversed_x,
+    const std::vector<double>& traversed_y,
+    const std::vector<double>& traversed_phi,
+    const std::vector<double>& traversed_kappa,
+    const std::vector<double>& XYbounds,
+    const PlannerOpenSpaceConfig& open_space_conf)
+```
 
-### 5. 节点动作的实际运动距离
+它主要完成：
 
-没有把一次节点扩展的 `step_size_` 改成轨迹采样点数量。
+1. 检查轨迹数组非空；
+2. 检查四个数组长度一致；
+3. 检查地图边界和分辨率；
+4. 取四组轨迹数组的 `back()` 作为当前节点终点状态；
+5. 对终点航向角归一化；
+6. 计算终点的 X、Y、航向离散栅格；
+7. 保存整段轨迹数组；
+8. 设置 `step_size_ = traversed_x_.size()`；
+9. 调用 `UpdateIndex()`。
 
-两者必须保持不同的含义。
+特别注意：
+
+```cpp
+step_size_ = traversed_x_.size();
+```
+
+**这里存储的是轨迹采样点数量，不是米制行驶距离。** 变量名 `step_size_` 容易让人误解，理解时要以赋值内容为准。
+
+### 18.4 `NormalizePhi()` 的作用
+
+```cpp
+double NormalizePhi(double phi) {
+    while (phi >= M_PI) {
+        phi -= 2.0 * M_PI;
+    }
+
+    while (phi < -M_PI) {
+        phi += 2.0 * M_PI;
+    }
+
+    return phi;
+}
+```
+
+把航向角归一化到：
+
+```text
+[-π, π)
+```
+
+例如：
+
+- `π` 会转换成 `-π`；
+- `3π/2` 会转换成 `-π/2`；
+- `-3π/2` 会转换成 `π/2`。
+
+**为什么要做？** 同一物理朝向可能用不同的角度数值表示。归一化可以让航向角离散化和索引计算更一致。
 
 ---
 
-## 十七、修改前后对比
+## 19. 当前 Node3d 索引：五维离散状态
 
-| 对比项目 | 修改前 | 修改后 |
-|---|---|---|
-| 节点状态识别 | 可能发生不同运动状态被合并 | 检查并完善状态索引 |
-| OPEN 集 | 已有节点不一定能更新更优路径 | 比较新旧 g 值，保留更优路径 |
-| 优先队列 | 旧节点记录可能继续参与搜索 | 使用版本号识别过期记录 |
-| 前进代价 | 可能将采样点数量当成距离 | 按实际运动距离计算 |
-| 倒车代价 | 存在相同的距离计算问题 | 按实际运动距离计算 |
-| RS 成功状态 | 可能提前记录成功 | 最终节点生成成功后再记录 |
-| RS 尝试条件 | 缺少部分保护检查 | 增加空指针和参数检查 |
-| 节点扩展 | 缺少部分参数合法性检查 | 增加参数检查 |
-| 碰撞检查 | 需要保证所有采样点有效 | 统一检查轨迹点、边界和障碍物 |
-| 搜索统计 | 部分数据重复累计 | 一次调用统计一次 |
-| 最终路径 | 需要防止回溯和拼接异常 | 增加数据有效性检查 |
+> **重点：当前代码的索引不只区分位置和航向，还把前进/倒车状态与转向档位加入索引。它是离散状态区分机制，不是禁止换挡的硬约束。**
+
+### 19.1 索引如何生成？
+
+当前代码：
+
+```cpp
+std::string Node3d::ComputeStringIndex(
+    int x_grid,
+    int y_grid,
+    int phi_grid,
+    int direction_grid,
+    int steer_grid) {
+
+    return std::to_string(x_grid) + "_" +
+           std::to_string(y_grid) + "_" +
+           std::to_string(phi_grid) + "_" +
+           std::to_string(direction_grid) + "_" +
+           std::to_string(steer_grid);
+}
+```
+
+索引格式：
+
+```text
+x_grid_y_grid_phi_grid_direction_grid_steer_grid
+```
+
+五个维度：
+
+| 维度 | 表示什么 |
+|---|---|
+| `x_grid` | X 位置栅格 |
+| `y_grid` | Y 位置栅格 |
+| `phi_grid` | 航向角栅格 |
+| `direction_grid` | 前进/倒车状态 |
+| `steer_grid` | 转向角离散档位 |
+
+例如：
+
+```text
+100_200_90_1_0
+```
+
+表示一个由五个离散分量组成的状态索引。每个分量的实际物理含义和范围还取决于栅格配置及转向定义。
+
+### 19.2 方向如何离散化？
+
+```cpp
+const int direction_grid = direction_ ? 1 : 0;
+```
+
+- `direction_ == true`，方向分量为 `1`；
+- `direction_ == false`，方向分量为 `0`。
+
+例如，位置和航向相同，但一个节点是前进，另一个节点是倒车：
+
+```text
+前进：100_200_90_1_0
+倒车：100_200_90_0_0
+```
+
+索引不同，所以 OPEN/CLOSED 不会把它们视为同一个离散搜索状态。
+
+**这叫方向状态区分，不叫严格方向约束。**
+
+它没有禁止：
+
+```text
+前进 → 倒车 → 前进
+```
+
+是否允许换挡、换挡代价多大，仍然由节点扩展和代价计算逻辑决定。索引只是让不同方向的状态不被合并。
+
+### 19.3 转向档位是什么？
+
+当前代码：
+
+```cpp
+int Node3d::SteeringToGrid(double steering) {
+    // 转向角每 15° 作为一个离散档位
+    const double steer_resolution = M_PI / 12.0;
+
+    return static_cast<int>(
+        std::lround(steering / steer_resolution));
+}
+```
+
+因为：
+
+```text
+π / 12 = 15°
+```
+
+所以实际转向角除以 15°，再四舍五入，得到转向档位。
+
+| 实际转向角 | 转向档位 |
+|---:|---:|
+| -30° | -2 |
+| -15° | -1 |
+| -7° | 0 |
+| 0° | 0 |
+| 7° | 0 |
+| 15° | 1 |
+| 30° | 2 |
+
+“转向档位”是算法内部的离散编号，不是车辆变速箱挡位。
+
+它的意义是：位置、航向和行驶方向都相同的两个节点，如果转向档位不同，也会获得不同索引。
+
+注意它是量化而不是精确角度比较。例如 0° 和 7° 都会被归入档位 0；因此不能认为不同的实际转向角一定会得到不同索引。
+
+### 19.4 `UpdateIndex()` 如何组合五个维度？
+
+```cpp
+void Node3d::UpdateIndex() {
+    const int direction_grid = direction_ ? 1 : 0;
+    const int steer_grid = SteeringToGrid(steering_);
+
+    index_ = ComputeStringIndex(
+        x_grid_,
+        y_grid_,
+        phi_grid_,
+        direction_grid,
+        steer_grid);
+}
+```
+
+它把位置、航向、方向、转向档位组合成最终字符串索引。
+
+### 19.5 为什么 `SetDirec()` 和 `SetSteer()` 要重新生成索引？
+
+```cpp
+void Node3d::SetDirec(bool direction) {
+    direction_ = direction;
+    UpdateIndex();
+}
+
+void Node3d::SetSteer(double steering) {
+    steering_ = steering;
+    UpdateIndex();
+}
+```
+
+方向或转向角变化后，对应的离散分量也可能变化，所以必须重新计算索引。
+
+例如：
+
+```text
+原状态：100_200_90_1_0
+方向改成倒车：100_200_90_0_0
+转向改成 15°：100_200_90_0_1
+```
+
+**重要实现注意：** 如果某个 `Node3d` 已经以旧索引作为 key 插入 `open_set_` 或 `close_set_`，之后再调用 `SetDirec()` 或 `SetSteer()` 改变索引，就可能造成 map/unordered_map 中保存的 key 与对象当前 `GetIndex()` 不一致。稳妥做法是先设置方向和转向，再使用最终索引插入集合；插入集合后不要再改变作为 key 的状态。
+
+### 19.6 当前索引对搜索的实际影响
+
+`Plan()` 中：
+
+```cpp
+open_set_.find(next_node->GetIndex());
+close_set_.find(next_node->GetIndex());
+```
+
+会使用这五维索引判断状态是否已经存在。
+
+因此，增加 `direction_grid` 和 `steer_grid` 会让原本可能合并的状态被区分开来。
+
+可能带来的效果：
+
+- 减少不同运动方向状态被错误合并的情况；
+- 区分不同转向档位的状态；
+- 增加离散搜索状态数量；
+- 可能增加 OPEN/CLOSED 中节点数量和搜索开销。
+
+这是一种搜索状态定义的改变，不只是字符串格式变化。
+
+### 19.7 当前 Node3d 代码需要核查的初始化问题
+
+数组构造函数和带配置的单点构造函数都会调用 `UpdateIndex()`。但你提供的 `node3d.cpp` 片段中，没有看到它们在调用前显式给 `direction_`、`steering_` 赋值。
+
+因此必须检查 `node3d.h` 的成员声明，确认是否有类似：
+
+```cpp
+bool direction_ = true;
+double steering_ = 0.0;
+```
+
+如果没有默认初始化，而构造函数在 `UpdateIndex()` 中直接读取这两个成员，就可能读取未初始化值，导致索引不可靠。
+
+另外，单纯的四参数构造函数只赋值了位置、航向和曲率，没有调用 `UpdateIndex()`。使用它创建的对象是否需要索引，要检查具体调用场景和头文件实现，不能默认认为索引已生成。
 
 ---
 
-## 十八、本次修复最核心的三个问题
+## 20. 相关函数之间的职责关系
 
-如果以后需要向其他人解释这次问题，不必一开始就讲所有函数。
+```text
+Next_node_generator()
+    生成候选运动及局部轨迹采样点
+          |
+          v
+Node3d 构造函数
+    保存终点状态和局部轨迹
+          |
+          v
+SetDirec() / SetSteer()
+    设置运动方向和转向状态，并更新索引
+          |
+          v
+GetIndex()
+    返回五维离散状态索引
+          |
+          v
+Plan()
+    使用索引查询 OPEN / CLOSED
+          |
+          +--> OPEN 不存在：插入
+          |
+          +--> OPEN 已存在：比较路径代价，必要时更新
+          |
+          +--> CLOSED 已存在：当前实现跳过
+          |
+          v
+GetResult()
+    沿父节点回溯，拼接各节点保存的局部轨迹
+```
 
-最重要的是下面三个方面。
-
-### 第一：搜索状态管理不正确
-
-节点索引和 OPEN 集更新是 Hybrid A* 搜索的基础。
-
-如果不同运动状态被错误地合并，或者已经存在的节点无法更新更优路径，那么搜索算法就不能正确地维护搜索状态。
-
-这会直接影响搜索结果。
-
-### 第二：代价计算不正确
-
-`GetStepSize()` 表示轨迹采样点数量，不是车辆实际行驶距离。
-
-原来的代价计算混淆了采样数量与实际运动距离，导致节点的 g 值不准确。
-
-修复后按照实际行驶距离计算前进和倒车基础代价。
-
-### 第三：RS 解析扩展状态管理不严谨
-
-RS 曲线计算成功，不等于最终节点一定生成成功。
-
-必须在曲线通过检查、成功转换为最终节点后，才能更新解析扩展成功标志。
-
-这样才能保证搜索状态和实际规划结果一致。
+| 函数/文件 | 主要职责 |
+|---|---|
+| `Next_node_generator()` | 生成不同方向、不同转向的候选运动 |
+| `node3d.cpp` | 保存节点状态、轨迹数据、离散索引 |
+| `GetIndex()` | 提供搜索状态标识 |
+| `CalculateNodeCost()` | 计算到达候选节点的代价 |
+| `Plan()` | 维护 OPEN/CLOSED、优先队列并组织搜索 |
+| `GetResult()` | 根据父节点关系恢复最终轨迹 |
 
 ---
 
-## 十九、后续调试建议：重点观察哪些日志？
+## 21. 本轮内容的核心结论
 
-后续再调试时，可以优先关注以下日志。
-
-### 1. 节点弹出
-
-```text
-[POP]
-```
-
-关注：
-
-- 当前节点坐标；
-- 当前节点代价；
-- 节点是否持续变化；
-- 是否大量重复弹出。
-
-### 2. 节点扩展
-
-```text
-[NEXT]
-[NODE_MOVE]
-[MOTION_DEBUG]
-```
-
-关注：
-
-- 节点扩展方向；
-- 转向角；
-- 实际运动距离；
-- 轨迹采样点；
-- 坐标和航向角是否连续。
-
-### 3. OPEN 集更新
-
-```text
-[OPEN_UPDATE]
-[OPEN_INSERT]
-```
-
-关注：
-
-- 是否出现更优路径；
-- 新旧 g 值是否合理；
-- 更新后版本号是否变化；
-- 是否出现大量重复更新。
-
-### 4. CLOSED 集跳过
-
-```text
-[SKIP_CLOSED]
-```
-
-关注：
-
-- 是否大量生成已经关闭的节点；
-- 是否存在节点反复生成但无法有效推进的情况。
-
-需要注意：当前实现中 CLOSED 节点不会重新打开，因此 CLOSED 集跳过次数高，并不能单独证明算法错误。
-
-### 5. RS 解析扩展
-
-```text
-[RS_DISTANCE]
-[RS_COLLISION]
-```
-
-关注：
-
-- 是否达到解析扩展距离；
-- RS 曲线是否生成成功；
-- 是否存在碰撞；
-- 是否成功生成最终节点。
-
-### 6. 最终规划结果
-
-关注：
-
-```text
-规划成功或失败
-最终节点
-最终轨迹长度
-前进和倒车分段
-```
+1. 原版 OPEN 逻辑对相同索引只保留第一次插入的节点，不会用后续更优路径更新它。
+2. 新版会比较仍在 OPEN 中的相同索引节点的路径代价，发现更优路径就替换。
+3. 新版用 `QueueEntry.version` 和 `open_version_` 识别优先队列中的过期条目。
+4. 版本号是队列条目的有效性标记，不是车辆运动状态。
+5. 当前实现仍然跳过已经在 CLOSED 中的状态，没有重新打开 CLOSED。
+6. `node3d.cpp` 负责节点状态、局部轨迹和离散索引管理，不负责完整搜索策略。
+7. 当前索引由位置、航向、前进/倒车状态和转向档位五部分组成。
+8. 前进/倒车加入索引表示区分方向状态，不表示禁止换挡。
+9. 转向档位是以 15° 为分辨率的角度量化编号，不是实际车辆挡位。
+10. 方向、转向状态必须在节点插入 OPEN/CLOSED 前设置好，避免插入后索引改变。
 
 ---
 
-## 二十、最终总结
+## 22. 日志与打印信息（附录）
 
-这次矿卡 Hybrid A* 泊车算法的问题，并不是单一的运动学公式错误，而是多个搜索环节的问题叠加在一起。
+### 22.1 原有搜索统计日志
 
-最初表现为节点在局部区域徘徊、OPEN 集无法有效更新更优节点、搜索代价不够合理，以及 RS 解析扩展状态管理不严谨。
+之前记录的一组搜索统计：
 
-经过逐步排查和修改，主要完成了以下工作：
+```
+loops = 250
+analytic_expansion = 250
 
-1. 检查并完善 Node3d 节点状态索引，避免不同运动状态被错误合并。
-2. 修复 OPEN 集中已有节点的更优代价更新逻辑。
-3. 使用版本号机制处理优先队列中的过期节点记录。
-4. 修复 TrajCost() 中轨迹采样点数量与实际行驶距离混淆的问题。
-5. 为 Next_node_generator() 增加必要的输入参数检查。
-6. 完善 ShouldTryAnalyticExpansion() 的保护逻辑。
-7. 修复 AnalyticExpansion() 中 RS 成功状态提前记录的问题。
-8. 检查 RSPCheck() 和 ValidityCheck() 的轨迹有效性检查。
-9. 整理 LoadRSPinCS() 中最终节点的方向、转向和前驱关系。
-10. 修复 Plan() 中搜索统计重复累计的问题。
-11. 完善 GetResult() 的节点回溯和轨迹拼接检查。
-12. 整理轨迹方向分段函数的输入检查。
+next_gen_calls = 2490
+next_nodes = 1885
+valid_nodes = 1356
+explored_nodes = 562
+```
 
-**本次修复的核心，是让 Hybrid A* 的节点状态管理、路径代价计算、OPEN 集更新和 RS 解析扩展形成正确且一致的搜索流程。**
+含义：
 
-目前实际运行已经表现为恢复正常，说明这次修改方向基本正确。但要评价算法是否完全稳定，还需要进一步通过不同起终点、不同障碍物布局、前进倒车切换以及多次重复规划进行验证。
+|统计项|含义|
+|---|---|
+|loops|搜索循环次数|
+|analytic_expansion|RS 解析扩展尝试次数|
+|next_gen_calls|普通候选节点生成函数调用次数|
+|next_nodes|成功生成的候选节点数量|
+|valid_nodes|通过有效性检查的节点数量|
+|explored_nodes|新增搜索节点数量|
+
+从这些统计可以看出：
+
+1. 算法确实执行了普通 Hybrid A* 节点扩展。
+    
+2. 算法也在每轮搜索中尝试 RS 解析连接。
+    
+3. RS 不是单独运行一次，而是随着普通搜索节点不断尝试。
+    
+4. 最终是否成功，要看是否有一次 RS 连接成功。
+    
+
+另一组 RS 结果打印：
+
+```
+Reed-Shepp path selected:
+pattern = RSR
+total_length = 2.991 m
+```
+
+说明本次成功选中了 RSR 类型的解析路径。
 
 ---
 
-## 二十一、后续需要继续验证的内容
 
-- [ ] 多组起终点测试，确认不再出现局部徘徊。
-- [ ] 测试需要多次前进、倒车切换的泊车场景。
-- [ ] 测试 RS 曲线成功和 RS 曲线碰撞两种情况。
-- [ ] 测试障碍物密集场景，检查碰撞检测是否可靠。
-- [ ] 检查 OPEN 集更新次数和过期队列记录数量。
-- [ ] 检查最终轨迹是否存在重复点、断点或方向错误。
-- [ ] 检查规划失败时是否能够正确返回，而不是保留上一次规划的状态。
-- [ ] 多次连续调用 Plan()，检查搜索容器和状态变量是否完全重置。
-- [ ] 在多车运行环境中检查不同规划器实例是否互相影响。
+### 22.2 本轮代码涉及的版本与节点状态打印，应该如何理解？
+
+如果后续在代码中增加或查看类似打印，可以按下面的字段理解：
+
+| 打印字段/变量 | 含义 |
+|---|---|
+| `id` | 节点的离散状态索引；当前版本由位置、航向、方向、转向档位组成 |
+| `cost` | 优先队列中用于排序的节点代价，具体含义以 `GetCost()` 实现为准 |
+| `version` | 该索引对应的队列条目版本号 |
+| `open_version_[id]` | 该索引当前有效的版本号 |
+| `GetTrajCost()` | 用于比较到达相同 OPEN 状态的路径代价 |
+| `open_set_` 命中 | 该离散索引当前存在于 OPEN |
+| `close_set_` 命中 | 该离散索引已经进入 CLOSED |
+
+排查时重点看：
+
+1. 同一个 `id` 是否出现多个 `version`；
+2. 旧 `version` 是否在出队时被跳过；
+3. 更优路径更新后，`open_set_` 保存的节点是否已替换；
+4. `GetIndex()` 是否在节点入集合前就已经包含正确的方向和转向档位；
+5. 是否出现节点插入集合后又调用 `SetDirec()` 或 `SetSteer()` 改变索引的情况。
+
+这些是日志排查思路，不代表当前代码已经打印了上述全部字段。实际打印内容以源码中的 `ROS_INFO`、`ROS_WARN`、`ROS_ERROR` 等语句为准。
 
