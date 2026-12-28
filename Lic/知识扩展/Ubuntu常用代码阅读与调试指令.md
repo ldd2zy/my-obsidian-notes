@@ -21,6 +21,40 @@ find . -type f -executable
 ```
 
 ## 2. 代码搜索（grep / rg）
+examples:
+ldd@ldd-ThinkBook-16-G8-IRL:~/mult_truck-main$ grep -nE 'yaml|safe_load|load' src/decision/scripts/truck_decision.py
+15:from config.config_loader import load_configs
+53:# 加载base.yaml, decision.yaml参数
+54:decision_config, base_config = load_configs(root_path)
+243:        data = json.loads(msg.data)
+261:        speed_data = json.loads(msg.data)
+270:        data = json.loads(msg.data)
+
+
+ldd@ldd-ThinkBook-16-G8-IRL:~/mult_truck-main$ grep -nE 'rospy\.(Publisher|Subscriber|Service|ServiceProxy)' \src/decision/scripts/truck_decision.py
+138:global_Map_Speed_pub = rospy.Publisher((_ns('global_Map_Speed_pub/from_Decision_to_PLan')), Planning, queue_size=10)
+139:global_Map_Speed_pub_toV2N = rospy.Publisher((_ns('global_Map_Speed_pub_toV2N')), std_msgs.msg.String, queue_size=10)
+140:parking_path_pub = rospy.Publisher((_ns('parking_path_from_decision')), PathInfo, queue_size=10)
+141:Lattice_path_pub = rospy.Publisher((_ns('latticeRefline')), RefLine, queue_size=10)
+142:Lattice_control_pub = rospy.Publisher((_ns('latticeControl')), LatticeControl, queue_size=10)
+143:global_map_path_pub = rospy.Publisher((_ns('global_path_rviz')), MarkerArray, queue_size=10)
+144:marker_map_publisher = rospy.Publisher((_ns('global_map_rviz')), MarkerArray, queue_size=10, latch=True)
+145:task_state_pub = rospy.Publisher((_ns('task_state')), std_msgs.msg.String, queue_size=10)
+146:Emergency_brake_pub = rospy.Publisher((_ns('emergency_brake_from_decision')), std_msgs.msg.String, queue_size=10)
+147:Decision_rviz_pub = rospy.Publisher((_ns('Decision_rviz_pub')), std_msgs.msg.String, queue_size=10)
+148:parking_point_pub = rospy.Publisher((_ns('parking_point/from_Decision_to_Parking')), ParkingPoint, queue_size=10)
+149:data_record_pub = rospy.Publisher((_ns('event_flag')), std_msgs.msg.String, queue_size=1)
+150:lane_boundary_msg_pub = rospy.Publisher((_ns('lane_boundary_msg')), LaneBoundary, queue_size=10)
+151:turn_signal_control_pub = rospy.Publisher((_ns('turn_signal_control')), LightControl, queue_size=10)
+769:    rospy.Subscriber((_ns('fusion/lidar_obstacle')), PerceptionObjects, call_back_perception_msg)
+770:    rospy.Subscriber((_ns('gps_imu')), Gps, call_back_ego_vehicle_data)
+771:    rospy.Subscriber((_ns('v2n/path')), std_msgs.msg.String, call_back_cloud_platform_msg)
+772:    rospy.Subscriber((_ns('v2n/speed')), std_msgs.msg.String, call_back_cloud_platform_speed_msg)
+773:    rospy.Subscriber((_ns('parking_path_from_hybrid_Astar')), ParkingPath, call_back_parking_path_msg)
+774:    rospy.Subscriber((_ns('ControlStatus_msg')), control_to_v2n, call_back_CTE_msg)
+775:    rospy.Subscriber((_ns('latticeState')), LatticeState, call_back_lattice_finish_msg)
+776:    rospy.Subscriber((_ns('ToControl_msg')), ToControl, call_back_fromVCU)
+777:    rospy.Subscriber((_ns('v2n/block_zone')), std_msgs.msg.String, call_back_block_zone_msg)
 
 ```bash
 # 递归搜索关键词，显示文件名和行号
@@ -55,6 +89,15 @@ rg "关键词" -g '*.cpp' -g '*.h'
 
 # 只搜索 Python 文件
 rg "关键词" -g '*.py'
+
+|命令|用途|记忆方法|
+|---|---|---|
+|`grep`|搜索文本|查找|
+|`-n`|显示行号|number|
+|`-E`|支持扩展正则|extended|
+|`sed -n '1,160p' 文件`|查看指定行|查看第1到160行|
+|`mkdir -p`|创建目录|make directory|
+|`touch`|创建空文件|创建文件|
 ```
 
 例子：

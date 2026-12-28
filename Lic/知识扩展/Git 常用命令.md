@@ -429,7 +429,58 @@ git push origin main
 ```bash
 git push -u origin feature/radar
 ```
+# Git 首次推送项目到远程仓库（重要）
 
+## 1. 配置用户信息（只需一次）
+```bash
+git config --global user.name "ldd2zy"
+git config --global user.email "864877956@qq.com"
+```
+
+## 2. 关联远程仓库
+```bash
+git remote add origin http://192.168.80.131/weifang-zhijia/optimization-of-the-decision-unit-for-trucks.git
+git remote -v
+```
+
+## 3. 确认当前分支
+```bash
+git branch --show-current
+```
+
+## 4. 首次推送
+```bash
+git push -u origin main
+```
+
+## 5. 若报 rejected，拉取并合并远程内容
+```bash
+git pull origin main --allow-unrelated-histories --no-rebase
+```
+
+## 6. 若 README.md 冲突，保留本地版本
+```bash
+git checkout --ours README.md
+git add README.md
+git commit -m "merge remote repository, resolve README conflict"
+```
+
+## 7. 再次推送
+```bash
+git push -u origin main
+```
+
+## 以后日常推送
+```bash
+git add .
+git commit -m "修改说明"
+git push
+```
+
+## 备注
+- 推送需输入 Git 平台账号密码；若报 `HTTP Basic: Access denied`，检查密码或改用 access token。
+- `--allow-unrelated-histories` 用于合并无关历史。
+- 冲突时 `--ours` 保留本地，`--theirs` 保留远程。
 ---
 
 # 五、Git 分支管理

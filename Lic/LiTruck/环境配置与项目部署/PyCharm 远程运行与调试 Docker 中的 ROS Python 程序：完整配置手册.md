@@ -1301,3 +1301,308 @@ $FilePath$ --debug
 **至此，Docker + ROS 的通用运行和远程断点调试配置完成。**
 
 后续只需要打开需要运行的 Python 文件，选择对应配置即可，不必针对每个 Python 文件重复创建运行配置。
+
+
+# PyCharm Docker 远程解释器下 Python 模块导入报红：排查与解决记录
+
+## 1. 问题现象
+
+在矿卡项目 `mult_truck-main` 中，决策端原有导入语句可以正常运行，但
+PyCharm 编辑器将部分项目模块标记为红色，提示无法解析引用：
+
+``` python
+import data.decision_state as state
+import base_function
+import perception_processing_lib
+```
+
+涉及的文件结构如下：
+
+``` text
+mult_truck-main/
+└── src/
+    └── decision/
+        └── scripts/
+            ├── communication/
+            ├── config/
+            ├── data/
+            │   ├── __init__.py
+            │   └── decision_state.py
+            ├── planning/
+            ├── base_function.py
+            ├── perception_processing_lib.py
+            └── truck_decision.py
+```
+
+这次问题的核心是 **PyCharm 项目结构中 `scripts`
+目录的标记类型不正确**，导致 IDE 静态分析无法按照原有导入方式解析模块。
+
+> 注意：IDE 报红不一定代表 Python
+> 运行时真的无法导入。要区分编辑器静态分析问题和程序运行时的模块搜索路径问题。
+
+------------------------------------------------------------------------
+
+## 2. 最终解决办法
+
+将：
+
+``` text
+src/decision/scripts
+```
+
+从 **资源文件夹（Resources）** 改为 **源代码文件夹（Sources）**。
+
+### 操作步骤
+
+1.  打开 `文件 → 设置`。
+
+2.  进入 `项目：mult_truck-main → 项目结构`。
+
+3.  在项目结构页面中找到右侧的文件夹标记区域。
+
+4.  如果 `src/decision/scripts`
+    位于「资源文件夹」列表中，点击该条目右侧的 `×`，取消资源文件夹标记。
+
+5.  在中间目录树中展开：
+
+    ``` text
+    /home/ldd/mult_truck-main
+    └── src
+        └── decision
+            └── scripts
+    ```
+
+6.  单击选中 `scripts` 文件夹。
+
+7.  点击页面上方的 **源代码（Sources）** 标记。
+
+8.  确认右侧「源文件夹」列表中出现：
+
+    ``` text
+    src/decision/scripts
+    ```
+
+9.  点击「应用」和「确定」。
+
+设置完成后，原来的 Python 导入语句不需要修改，PyCharm 的红色波浪线消失。
+
+### 修改前后对比
+
+  项目                                   修改前       修改后
+  -------------------------------------- ------------ --------------
+  `src/decision/scripts` 的标记          资源文件夹   源代码文件夹
+  PyCharm 是否按 Python 源码根目录解析   不正确       正确
+  原有 `import` 语句                     报红         不再报红
+  是否需要修改业务代码                   不需要       不需要
+
+------------------------------------------------------------------------
+
+## 3. 为什么这样修改就能解决？
+
+Python 的导入语句：
+
+``` python
+import data.decision_state as state
+```
+
+表示 Python 需要在模块搜索路径中找到一个名为 `data` 的包，并在其中找到
+`decision_state.py`。
+
+当前项目中：
+
+``` text
+src/decision/scripts/
+├── data/
+│   ├── __init__.py
+│   └── decision_state.py
+├── base_function.py
+└── perception_processing_lib.py
+```
+
+因此，按照现有导入方式，`scripts` 本身应该作为模块搜索根目录：
+
+-   `data.decision_state` 对应 `scripts/data/decision_state.py`
+-   `base_function` 对应 `scripts/base_function.py`
+-   `perception_processing_lib` 对应
+    `scripts/perception_processing_lib.py`
+
+PyCharm 的「源代码文件夹（Sources Root）」标记会告诉
+IDE：该目录是源码解析的起点。这样 IDE 就能从 `scripts`
+目录开始解析上述模块。
+
+而「资源文件夹（Resources）」用于标记资源文件目录，不是这里需要的 Python
+源码根目录。因此之前将 `scripts` 标记为资源文件夹时，IDE
+无法正确识别这组导入关系。
+
+------------------------------------------------------------------------
+
+## 4. 排查过程：哪些检查有用？
+
+### 4.1 先确认项目文件是否真实存在
+
+检查目录：
+
+``` text
+src/decision/scripts/
+```
+
+确认其中存在：
+
+``` text
+data/decision_state.py
+base_function.py
+perception_processing_lib.py
+```
+
+同时确认 `data` 目录中存在 `__init__.py`。
+
+这一步可以排除文件缺失、目录层级错误等问题。
+
+### 4.2 再区分 IDE 报红和 Python 运行时导入
+
+在 Docker 容器中执行过以下测试：
+
+``` bash
+docker exec -it ros1 bash -c '
+python3 -c "
+import sys
+sys.path.insert(0, \"/home/ldd/mult_truck-main/src/decision/scripts\")
+import data.decision_state
+import base_function
+import perception_processing_lib
+print(\"三个项目模块均导入成功\")
+"
+'
+```
+
+结果显示三个模块均能成功导入。
+
+这说明：在显式将 `scripts` 加入 `sys.path` 后，Python
+运行时可以找到这些模块。由此可以判断，至少在该容器环境和该测试条件下，模块文件本身及其导入结构没有问题。
+
+### 4.3 检查 PyCharm 解释器搜索路径
+
+在 PyCharm 的 Docker 远程解释器设置中，曾看到用户添加了：
+
+``` text
+/opt/ros/noetic/lib/python3/dist-packages
+/usr/lib/python3.8
+/usr/lib/python3.8/lib-dynload
+/usr/local/lib/python3.8/dist-packages
+/usr/lib/python3/dist-packages
+/home/ldd/mult_truck-main/devel/lib/python3/dist-packages
+/home/ldd/mult_truck-main/src/decision/scripts
+```
+
+这些路径属于解释器的 Python 搜索路径设置。
+
+但仅仅把目录添加到解释器路径，并不能替代 PyCharm
+项目结构中的源码目录标记。最终解决本次编辑器报红问题的关键，是把
+`scripts` 正确标记为 Sources Root。
+
+### 4.4 检查 PyCharm Console 的临时工作目录
+
+PyCharm 远程 Console 曾显示类似：
+
+``` text
+/tmp/32d0a964-d8fd-4e26-aa0b-cbe4511c7d3e
+```
+
+并且临时同步目录中的：
+
+``` text
+/tmp/32d0a964-d8fd-4e26-aa0b-cbe4511c7d3e/src/decision/scripts
+```
+
+可以找到项目脚本。
+
+这说明 PyCharm 的远程运行环境中出现了临时项目同步目录。排查时不能只看到
+`/tmp` 就认定配置错误，也不能直接假设它与平时执行 `docker exec ros1`
+进入的环境完全相同。
+
+本次最终解决报红并不是通过修改临时目录或重建 Docker
+容器实现的，而是通过修正 PyCharm 项目结构中的目录标记实现的。
+
+------------------------------------------------------------------------
+
+## 5. 为什么没有修改原来的 import？
+
+最终保留：
+
+``` python
+import data.decision_state as state
+import base_function
+import perception_processing_lib
+```
+
+没有改成：
+
+``` python
+from decision.scripts import base_function
+from decision.scripts import perception_processing_lib
+from decision.scripts.data import decision_state as state
+```
+
+原因是：同一个 Python 文件如果通过不同的模块名称被导入，可能在
+`sys.modules` 中形成两个不同的模块对象。
+
+例如：
+
+``` python
+import data.decision_state as a
+from decision.scripts.data import decision_state as b
+
+print(a is b)
+```
+
+如果这两个名称分别加载了模块，可能得到：
+
+``` text
+False
+```
+
+此时：
+
+``` python
+a.CTE = 10
+```
+
+不一定会改变：
+
+``` python
+b.CTE
+```
+
+对于决策端这种包含共享状态变量的程序，随意更改导入路径可能造成状态不一致。因此，这次只修正
+IDE 项目配置，保留原有导入方式。
+
+------------------------------------------------------------------------
+
+## 6. 本次问题的结论
+
+**根本解决点：**
+
+`src/decision/scripts`
+被错误地标记为「资源文件夹」，应当改为「源代码文件夹（Sources Root）」。
+
+**最终效果：**
+
+-   PyCharm 不再将原有三个项目模块标记为无法解析。
+-   保留原有 Python `import` 语句。
+-   不需要为了消除红线而修改业务代码。
+-   不需要删除或重建 Docker 远程解释器。
+-   不需要因为这次 IDE 报红问题而修改 ROS 通信逻辑。
+
+## 7. 以后遇到类似问题，建议按这个顺序排查
+
+1.  **检查文件是否存在：** 确认模块文件、目录层级和 `__init__.py`。
+2.  **检查运行时导入：** 在实际运行环境中测试 `import` 是否成功。
+3.  **检查解释器：** 确认 PyCharm 选择的 Python 解释器正确。
+4.  **检查项目结构：**
+    确认模块所在的父目录被标记为「源代码文件夹」，而不是「资源文件夹」。
+5.  **最后再考虑缓存：** 如果项目结构正确但仍然报红，再尝试重新索引或
+    Invalidate Caches。
+
+> 经验：当 Python 程序实际能运行、只有 PyCharm
+> 编辑器报红时，不要急着改业务代码中的 `import`。先检查 IDE
+> 的源码根目录配置。
